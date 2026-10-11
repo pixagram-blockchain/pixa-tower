@@ -16,17 +16,22 @@ export interface MetricDef {
   id: string;
   title: string;
   unit: string;
-  section: "accounts" | "content" | "votes" | "rewards" | "economy" | "governance" | "portals" | "chain" | "social" | "security";
+  section: "accounts" | "content" | "artwork" | "votes" | "rewards" | "economy" | "governance" | "portals" | "chain" | "social" | "security";
   kind: MetricKind;
   grains: Grain[];
   description: string;
   version: number;
   sql?: string;
+  /** Counter with dimensions only: no zero total row is written for empty hours. */
+  noTotal?: boolean;
 }
 
-const H: Grain[] = ["hour", "day", "week", "month"];
+const H: Grain[] = ["hour", "day", "week", "month", "year"];
 const D: Grain[] = ["day"];
-const DW: Grain[] = ["day", "week", "month"];
+const DW: Grain[] = ["day", "week", "month", "year"];
+
+// Transfers between accounts: plain transfers and executed recurrent transfers (savings moves excluded).
+const TRANSFER_OPS = `op IN ('transfer','fill_recurrent_transfer') AND asset IN ('PIXA','PXS')`;
 
 // Root content kinds counted as "posts" for creators.
 const ACTIVE_FILTER = `type NOT IN ('feed_publish','witness_set_properties','witness_update')`;
@@ -180,11 +185,10 @@ export const METRICS: MetricDef[] = [
 
   // ------------------------------------------------------------------ votes and controversy
   {
-    id: "votes_cast", title: "Votes cast", unit: "votes", section: "votes", kind: "counter", grains: H, version: 1,
-    description: "Vote operations. Dimensions: up, down, unvote.",
+    id: "votes_cast", title: "Votes cast", unit: "votes", section: "votes", kind: "counter", grains: H, version: 2,
+    description: "Vote operations. Dimensions: up, down, unvote, from each operation's weight.",
     sql: `SELECT '' AS dim, COUNT(*) AS value FROM op_log WHERE type = 'vote' AND ts >= ?1 AND ts < ?2
-          UNION ALL SELECT CASE WHEN percent > 0 THEN 'up' WHEN percent < 0 THEN 'down' ELSE 'unvote' END, COUNT(*)
-          FROM votes WHERE ts >= ?1 AND ts < ?2 GROUP BY 1`,
+          UNION ALL SELECT COALESCE(sub, 'unknown'), COUNT(*) FROM op_log WHERE type = 'vote' AND ts >= ?1 AND ts < ?2 GROUP BY 1`,
   },
   {
     id: "controversy_index", title: "Controversy index", unit: "0-1", section: "votes", kind: "range", grains: DW, version: 1,
@@ -294,7 +298,7 @@ export const METRICS: MetricDef[] = [
   // ------------------------------------------------------------------ economy
   { id: "current_supply", title: "Current PIXA supply", unit: "PIXA", section: "economy", kind: "gauge", grains: H, version: 1, description: "current_supply from the chain." },
   { id: "virtual_supply", title: "Virtual supply", unit: "PIXA", section: "economy", kind: "gauge", grains: H, version: 1, description: "PIXA supply plus PXS converted at the median feed." },
-  { id: "pxs_supply", title: "PXS supply", unit: "PXS", section: "economy", kind: "gauge", grains: H, version: 1, description: "current_pxs_supply from the chain, DPF included." },
+  { id: "pxs_supply", title: "PXS supply", unit: "PXS", section: "economy", kind: "gauge", grains: H, version: 2, description: "current_pxs_supply from the chain, DPF included. Dimension outside_dpf: without the DPF's PXS." },
   { id: "dpf_balance", title: "DPF balance", unit: "PXS", section: "economy", kind: "gauge", grains: H, version: 1, description: "PXS held by the Decentralized Pixa Fund account." },
   { id: "liquid_pixa", title: "Liquid PIXA", unit: "PIXA", section: "economy", kind: "gauge", grains: H, version: 1, description: "Sum of balances and savings of all accounts except the DPF account." },
   { id: "liquid_pxs", title: "Liquid PXS", unit: "PXS", section: "economy", kind: "gauge", grains: H, version: 1, description: "Sum of PXS balances and savings, DPF excluded." },
@@ -315,7 +319,7 @@ export const METRICS: MetricDef[] = [
   { id: "pxp_gini", title: "Stake Gini", unit: "0-1", section: "economy", kind: "daily", grains: D, version: 1, description: "Gini of own PXP across user accounts (system and portal accounts excluded)." },
   { id: "pxp_nakamoto", title: "Stake Nakamoto coefficient", unit: "accounts", section: "economy", kind: "daily", grains: D, version: 1, description: "Fewest user accounts holding more than 50% of user PXP." },
   {
-    id: "transfers_volume", title: "Transfer volume", unit: "units", section: "economy", kind: "counter", grains: H, version: 1,
+    id: "transfers_volume", title: "Transfer volume", unit: "units", section: "economy", kind: "counter", grains: H, version: 1, noTotal: true,
     description: "Transfers (including savings and recurrent). Dimension: asset (PIXA, PXS, VESTS).",
     sql: `SELECT asset AS dim, SUM(amount) / CASE WHEN asset = 'VESTS' THEN 1e6 ELSE 1e3 END AS value FROM transfers
           WHERE ts >= ?1 AND ts < ?2 AND op NOT LIKE 'fill_%' GROUP BY asset`,
@@ -335,7 +339,7 @@ export const METRICS: MetricDef[] = [
     sql: `SELECT '' AS dim, COUNT(*) AS value FROM stake_events WHERE op = 'delegate' AND ts >= ?1 AND ts < ?2`,
   },
   {
-    id: "conversions", title: "Conversions and market fills", unit: "operations", section: "economy", kind: "counter", grains: H, version: 1,
+    id: "conversions", title: "Conversions and market fills", unit: "operations", section: "economy", kind: "counter", grains: H, version: 1, noTotal: true,
     description: "Conversion requests, fills and order fills. Dimension: operation.",
     sql: `SELECT op AS dim, COUNT(*) AS value FROM market_events WHERE ts >= ?1 AND ts < ?2 GROUP BY op`,
   },
@@ -416,7 +420,7 @@ export const METRICS: MetricDef[] = [
           UNION ALL SELECT community, COUNT(*) FROM community_ops WHERE action IN ('mutePost','unmutePost','pinPost','unpinPost','flagPost') AND community IS NOT NULL AND ts >= ?1 AND ts < ?2 GROUP BY community`,
   },
   {
-    id: "portal_subscriptions", title: "Portal subscriptions", unit: "operations", section: "portals", kind: "counter", grains: H, version: 1,
+    id: "portal_subscriptions", title: "Portal subscriptions", unit: "operations", section: "portals", kind: "counter", grains: H, version: 1, noTotal: true,
     description: "Subscribe minus unsubscribe operations. Dimension: portal.",
     sql: `SELECT community AS dim, SUM(CASE WHEN action = 'subscribe' THEN 1 WHEN action = 'unsubscribe' THEN -1 ELSE 0 END) AS value
           FROM community_ops WHERE action IN ('subscribe','unsubscribe') AND ts >= ?1 AND ts < ?2 GROUP BY community`,
@@ -461,7 +465,7 @@ export const METRICS: MetricDef[] = [
             FROM blocks WHERE ts >= ?1 AND ts < ?2`,
   },
   {
-    id: "custom_json_ops", title: "custom_json by id", unit: "operations", section: "chain", kind: "counter", grains: H, version: 1,
+    id: "custom_json_ops", title: "custom_json by id", unit: "operations", section: "chain", kind: "counter", grains: H, version: 1, noTotal: true,
     description: "custom_json operations per id: new ids show new apps building on the chain.",
     sql: `SELECT COALESCE(sub, '') AS dim, COUNT(*) AS value FROM op_log WHERE type = 'custom_json' AND ts >= ?1 AND ts < ?2 GROUP BY sub`,
   },
@@ -486,7 +490,7 @@ export const METRICS: MetricDef[] = [
     sql: `SELECT '' AS dim, COUNT(*) AS value FROM reblogs WHERE ts >= ?1 AND ts < ?2`,
   },
   { id: "follow_reciprocity", title: "Mutual follows", unit: "ratio", section: "social", kind: "daily", grains: D, version: 1, description: "Share of follows that are mutual." },
-  { id: "isolated_active_accounts", title: "Active accounts with no follower", unit: "accounts", section: "social", kind: "daily", grains: D, version: 1, description: "User accounts active in the last 30 days that nobody follows." },
+  { id: "isolated_active_accounts", title: "Active accounts with no follower", unit: "accounts", section: "social", kind: "daily", grains: D, version: 2, description: "User accounts active in the 30 days ending that day that nobody followed at the end of the day." },
 
   // ------------------------------------------------------------------ security
   {
@@ -501,6 +505,205 @@ export const METRICS: MetricDef[] = [
     id: "large_outflows_after_key_change", title: "Outflows after a key change", unit: "transfers", section: "security", kind: "daily", grains: D, version: 1,
     description: "Transfers or power-down starts within 1 hour after the same account changed its owner or active key. Extra: accounts.",
   },
+  // ------------------------------------------------------------------ witness reports
+  {
+    id: "witness_approvals", title: "Witness approvals by witness", unit: "votes", section: "governance", kind: "counter", grains: H, version: 1,
+    description: "Witness approvals cast. Dimension: the witness voted for.",
+    sql: `SELECT '' AS dim, COUNT(*) AS value FROM witness_votes_log WHERE approve = 1 AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT witness, COUNT(*) FROM witness_votes_log WHERE approve = 1 AND ts >= ?1 AND ts < ?2 GROUP BY witness`,
+  },
+  {
+    id: "witness_removals", title: "Witness removals by witness", unit: "votes", section: "governance", kind: "counter", grains: H, version: 1,
+    description: "Witness approvals removed. Dimension: the witness.",
+    sql: `SELECT '' AS dim, COUNT(*) AS value FROM witness_votes_log WHERE approve = 0 AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT witness, COUNT(*) FROM witness_votes_log WHERE approve = 0 AND ts >= ?1 AND ts < ?2 GROUP BY witness`,
+  },
+  {
+    id: "witness_stake_added", title: "Stake added to witnesses", unit: "VESTS", section: "governance", kind: "counter", grains: H, version: 1,
+    description: "Stake behind witness approvals: the voter's own and proxied VESTS when the Tower read the vote. Dimension: witness.",
+    sql: `SELECT '' AS dim, COALESCE(SUM(voter_vests), 0) / 1e6 AS value FROM witness_votes_log WHERE approve = 1 AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT witness, COALESCE(SUM(voter_vests), 0) / 1e6 FROM witness_votes_log WHERE approve = 1 AND ts >= ?1 AND ts < ?2 GROUP BY witness`,
+  },
+  {
+    id: "witness_stake_removed", title: "Stake removed from witnesses", unit: "VESTS", section: "governance", kind: "counter", grains: H, version: 1,
+    description: "Stake behind removed witness approvals, valued as for witness_stake_added. Dimension: witness.",
+    sql: `SELECT '' AS dim, COALESCE(SUM(voter_vests), 0) / 1e6 AS value FROM witness_votes_log WHERE approve = 0 AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT witness, COALESCE(SUM(voter_vests), 0) / 1e6 FROM witness_votes_log WHERE approve = 0 AND ts >= ?1 AND ts < ?2 GROUP BY witness`,
+  },
+  {
+    id: "block_production", title: "Block production", unit: "ratio", section: "governance", kind: "range", grains: H, version: 1,
+    description: "Blocks produced over scheduled slots (produced + missed). Dimension: witness, its own completion. Extra: produced and missed.",
+    sql: `SELECT '' AS dim, p.n * 1.0 / NULLIF(p.n + m.n, 0) AS value, json_object('produced', p.n, 'missed', m.n) AS extra
+          FROM (SELECT COUNT(*) AS n FROM blocks WHERE ts >= ?1 AND ts < ?2) p, (SELECT COUNT(*) AS n FROM witness_missed WHERE ts >= ?1 AND ts < ?2) m
+          UNION ALL SELECT x.w, COALESCE(p.n, 0) * 1.0 / (COALESCE(p.n, 0) + COALESCE(m.n, 0)),
+            json_object('produced', COALESCE(p.n, 0), 'missed', COALESCE(m.n, 0))
+          FROM (SELECT witness AS w FROM blocks WHERE ts >= ?1 AND ts < ?2 UNION SELECT witness FROM witness_missed WHERE ts >= ?1 AND ts < ?2) x
+          LEFT JOIN (SELECT witness, COUNT(*) AS n FROM blocks WHERE ts >= ?1 AND ts < ?2 GROUP BY witness) p ON p.witness = x.w
+          LEFT JOIN (SELECT witness, COUNT(*) AS n FROM witness_missed WHERE ts >= ?1 AND ts < ?2 GROUP BY witness) m ON m.witness = x.w`,
+  },
+  {
+    id: "producer_rewards", title: "Producer rewards by witness", unit: "VESTS", section: "governance", kind: "counter", grains: H, version: 1,
+    description: "Stake paid to witnesses for the blocks they produced. Dimension: witness.",
+    sql: `SELECT '' AS dim, COALESCE(SUM(vests), 0) / 1e6 AS value FROM rewards WHERE type = 'producer' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT account, SUM(vests) / 1e6 FROM rewards WHERE type = 'producer' AND ts >= ?1 AND ts < ?2 GROUP BY account`,
+  },
+  { id: "witness_interest_rate", title: "PXS savings interest rate", unit: "%", section: "governance", kind: "gauge", grains: H, version: 1, description: "The chain's median interest rate on PXS savings (total) and each witness's vote (dimension: witness with a signing key)." },
+  { id: "feed_freshness", title: "Price feed freshness", unit: "witnesses", section: "governance", kind: "gauge", grains: H, version: 1, description: "Elected witnesses by age of their last price feed. Dimensions: <15m, 15-30m, 30-60m, 1-24h, >24h." },
+  { id: "witness_versions", title: "Witness software versions", unit: "witnesses", section: "governance", kind: "gauge", grains: H, version: 1, description: "Witnesses with a signing key, by running version. Dimension: version. Extra: their hardfork votes." },
+  {
+    id: "vote_concentration", title: "Witness vote concentration", unit: "ratio", section: "governance", kind: "daily", grains: D, version: 1,
+    description: "Share of witness-voting stake held by the largest 1, 5, 10, 20 and 50 voting entities; proxied stake counts with its proxy. Dimensions top1 to top50. Extra: entities, vote links, the largest entity.",
+  },
+
+  // ------------------------------------------------------------------ finance
+  { id: "market_price", title: "Internal market price", unit: "PIXA per PXS", section: "economy", kind: "gauge", grains: H, version: 1, description: "Last trade on the internal market. Extra: best bid and ask. Empty before the first trade." },
+  { id: "market_spread", title: "Internal market spread", unit: "ratio", section: "economy", kind: "gauge", grains: H, version: 1, description: "(ask − bid) ÷ mid of the internal market's best orders. Empty without orders on both sides." },
+  {
+    id: "market_volume", title: "Internal market volume", unit: "trades", section: "economy", kind: "counter", grains: H, version: 1,
+    description: "Filled orders (total). Dimensions pixa and pxs: amounts traded.",
+    sql: `SELECT '' AS dim, COUNT(*) AS value FROM market_events WHERE op = 'fill_order' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pixa', COALESCE(SUM(CASE WHEN asset_in = 'PIXA' THEN amount_in WHEN asset_out = 'PIXA' THEN amount_out ELSE 0 END), 0) / 1e3
+            FROM market_events WHERE op = 'fill_order' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pxs', COALESCE(SUM(CASE WHEN asset_in = 'PXS' THEN amount_in WHEN asset_out = 'PXS' THEN amount_out ELSE 0 END), 0) / 1e3
+            FROM market_events WHERE op = 'fill_order' AND ts >= ?1 AND ts < ?2`,
+  },
+  {
+    id: "supply_split", title: "Supply by holder", unit: "PIXA", section: "economy", kind: "gauge", grains: H, version: 1,
+    description: "Virtual supply by holder, PXS at the feed: liquid, savings, staked and unclaimed (user accounts), dpf, exchanges, system accounts, other (reward pool, conversions, orders, escrow). Extra: share of virtual supply.",
+  },
+  {
+    id: "inflation", title: "New supply", unit: "PIXA", section: "economy", kind: "daily", grains: D, version: 1,
+    description: "New supply that day in PIXA equivalent: the change in PIXA supply plus the change in PXS supply at the feed, between the snapshots nearest midnight (empty before the Tower's first snapshot). Dimensions authors, curators, beneficiaries, witnesses, dpf: what each received that day. Extra: yearly rate and the chain's split.",
+  },
+  { id: "inflation_rate", title: "Yearly inflation rate", unit: "ratio", section: "economy", kind: "daily", grains: D, version: 1, description: "The day's new supply × 365 over virtual supply." },
+  {
+    id: "burns", title: "Supply burned", unit: "units", section: "economy", kind: "counter", grains: H, version: 1, noTotal: true,
+    description: "Supply destroyed. Dimensions: pixa_null and pxs_null (balances cleared from the null account), pixa_converted (PIXA used in PIXA→PXS conversions, fee included), conversion_fee (PIXA, the 5% fee part), pxs_converted (PXS burned in PXS→PIXA conversions).",
+    sql: `SELECT 'pixa_null' AS dim, COALESCE(SUM(pixa), 0) / 1e3 AS value FROM ledger_events WHERE kind = 'burn' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pxs_null', COALESCE(SUM(pxs), 0) / 1e3 FROM ledger_events WHERE kind = 'burn' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pixa_converted', COALESCE(SUM(amount_in), 0) / 1e3 FROM market_events WHERE op = 'fill_collateralized_convert_request' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'conversion_fee', COALESCE(SUM(amount_in), 0) / 1e3 / 21.0 FROM market_events WHERE op = 'fill_collateralized_convert_request' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pxs_converted', COALESCE(SUM(amount_in), 0) / 1e3 FROM market_events WHERE op = 'fill_convert_request' AND ts >= ?1 AND ts < ?2`,
+  },
+  { id: "pxs_savings", title: "PXS in savings", unit: "PXS", section: "economy", kind: "gauge", grains: H, version: 1, description: "PXS held in savings by every account except the DPF. Dimension holders: accounts holding some (a count)." },
+  {
+    id: "savings_flows", title: "Savings deposits and withdrawals", unit: "units", section: "economy", kind: "counter", grains: H, version: 1, noTotal: true,
+    description: "Moved into savings (pxs_in, pixa_in) and paid out of savings after the 3-day wait (pxs_out, pixa_out).",
+    sql: `SELECT 'pxs_in' AS dim, COALESCE(SUM(amount), 0) / 1e3 AS value FROM transfers WHERE op = 'transfer_to_savings' AND asset = 'PXS' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pxs_out', COALESCE(SUM(amount), 0) / 1e3 FROM transfers WHERE op = 'fill_transfer_from_savings' AND asset = 'PXS' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pixa_in', COALESCE(SUM(amount), 0) / 1e3 FROM transfers WHERE op = 'transfer_to_savings' AND asset = 'PIXA' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pixa_out', COALESCE(SUM(amount), 0) / 1e3 FROM transfers WHERE op = 'fill_transfer_from_savings' AND asset = 'PIXA' AND ts >= ?1 AND ts < ?2`,
+  },
+  {
+    id: "savings_interest", title: "Savings interest paid", unit: "PXS", section: "economy", kind: "range", grains: DW, version: 1,
+    description: "PXS interest paid on savings. Dimension accounts: accounts paid (a count).",
+    sql: `SELECT '' AS dim, COALESCE(SUM(pxs), 0) / 1e3 AS value FROM ledger_events WHERE kind = 'interest' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'accounts', COUNT(DISTINCT account) FROM ledger_events WHERE kind = 'interest' AND ts >= ?1 AND ts < ?2`,
+  },
+  {
+    id: "conversions_volume", title: "Conversions", unit: "units", section: "economy", kind: "counter", grains: H, version: 1, noTotal: true,
+    description: "Filled conversions. PIXA→PXS (collateralised): pixa_to_pxs_in (PIXA used, fee included) and pixa_to_pxs_out (PXS created). PXS→PIXA: pxs_to_pixa_in (PXS burned) and pxs_to_pixa_out (PIXA created).",
+    sql: `SELECT 'pixa_to_pxs_in' AS dim, COALESCE(SUM(amount_in), 0) / 1e3 AS value FROM market_events WHERE op = 'fill_collateralized_convert_request' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pixa_to_pxs_out', COALESCE(SUM(amount_out), 0) / 1e3 FROM market_events WHERE op = 'fill_collateralized_convert_request' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pxs_to_pixa_in', COALESCE(SUM(amount_in), 0) / 1e3 FROM market_events WHERE op = 'fill_convert_request' AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pxs_to_pixa_out', COALESCE(SUM(amount_out), 0) / 1e3 FROM market_events WHERE op = 'fill_convert_request' AND ts >= ?1 AND ts < ?2`,
+  },
+  { id: "conversion_collateral", title: "Collateral in pending conversions", unit: "PIXA", section: "economy", kind: "daily", grains: D, version: 1, description: "PIXA locked as collateral in PIXA→PXS conversions not yet filled, at the end of the day. Extra: open requests." },
+  {
+    id: "powerdowns_started", title: "Power-downs started", unit: "operations", section: "economy", kind: "counter", grains: H, version: 1,
+    description: "Power-downs started or changed (total). Dimensions: stopped (power-downs cancelled), vests (VESTS set to unvest by the starts).",
+    sql: `SELECT '' AS dim, COUNT(*) AS value FROM stake_events WHERE op = 'power_down_set' AND vests > 0 AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'stopped', COUNT(*) FROM stake_events WHERE op = 'power_down_set' AND vests = 0 AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'vests', COALESCE(SUM(vests), 0) / 1e6 FROM stake_events WHERE op = 'power_down_set' AND vests > 0 AND ts >= ?1 AND ts < ?2`,
+  },
+  {
+    id: "delegation_flows", title: "Delegations started and removed", unit: "operations", section: "economy", kind: "counter", grains: H, version: 1, noTotal: true,
+    description: "Delegation operations by effect. Dimensions: started (no delegation before between the two accounts), changed, removed.",
+    sql: `WITH d AS (SELECT s.vests, (SELECT p.vests FROM stake_events p WHERE p.op = 'delegate' AND p.account = s.account AND p.counterparty = s.counterparty
+                   AND (p.block < s.block OR (p.block = s.block AND p.pos < s.pos)) ORDER BY p.block DESC, p.pos DESC LIMIT 1) AS prev
+                 FROM stake_events s WHERE s.op = 'delegate' AND s.ts >= ?1 AND s.ts < ?2)
+          SELECT 'started' AS dim, COUNT(*) AS value FROM d WHERE vests > 0 AND COALESCE(prev, 0) = 0
+          UNION ALL SELECT 'changed', COUNT(*) FROM d WHERE vests > 0 AND COALESCE(prev, 0) > 0
+          UNION ALL SELECT 'removed', COUNT(*) FROM d WHERE vests = 0`,
+  },
+  { id: "delegated_total", title: "Pixa Power delegated", unit: "PXP", section: "economy", kind: "gauge", grains: H, version: 1, description: "Pixa Power in all current delegations. Extra: number of delegations." },
+  {
+    id: "transfer_activity", title: "Transfers between accounts", unit: "transfers", section: "economy", kind: "range", grains: H, version: 1,
+    description: "PIXA and PXS transfers between accounts (plain and executed recurrent; savings moves excluded). Dimensions: senders (distinct), pixa and pxs (amounts).",
+    sql: `SELECT '' AS dim, COUNT(*) AS value FROM transfers WHERE ${TRANSFER_OPS} AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'senders', COUNT(DISTINCT sender) FROM transfers WHERE ${TRANSFER_OPS} AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pixa', COALESCE(SUM(CASE WHEN asset = 'PIXA' THEN amount ELSE 0 END), 0) / 1e3 FROM transfers WHERE ${TRANSFER_OPS} AND ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'pxs', COALESCE(SUM(CASE WHEN asset = 'PXS' THEN amount ELSE 0 END), 0) / 1e3 FROM transfers WHERE ${TRANSFER_OPS} AND ts >= ?1 AND ts < ?2`,
+  },
+  { id: "exchange_holdings", title: "Held on exchanges", unit: "units", section: "economy", kind: "gauge", grains: H, version: 1, description: "PIXA (dimension pixa) and PXS (dimension pxs) held by the accounts in EXCHANGE_ACCOUNTS. Empty until accounts are listed." },
+  {
+    id: "exchange_netflow", title: "Net flow to exchanges", unit: "units", section: "economy", kind: "counter", grains: H, version: 1, noTotal: true,
+    description: "Transferred to the accounts in EXCHANGE_ACCOUNTS minus transferred out of them. Dimensions: pixa, pxs. Empty until accounts are listed.",
+  },
+  { id: "escrow_open", title: "Held in escrow", unit: "units", section: "economy", kind: "daily", grains: D, version: 1, description: "PIXA (dimension pixa) and PXS (dimension pxs) held in open escrows at the end of the day, fees excluded." },
+
+  // ------------------------------------------------------------------ network statistics
+  { id: "registrations_activated", title: "New accounts that became active", unit: "accounts", section: "accounts", kind: "daily", grains: D, version: 1, description: "Of the user accounts created that day, how many have voted, posted or commented since (recomputed for 30 days). Extra: created, share, median days to the first action." },
+  {
+    id: "account_creators", title: "Accounts created by creator", unit: "accounts", section: "accounts", kind: "counter", grains: H, version: 1,
+    description: "Accounts created, by the account that created them. Dimension: creator.",
+    sql: `SELECT '' AS dim, COUNT(*) AS value FROM accounts WHERE created_ts >= ?1 AND created_ts < ?2
+          UNION ALL SELECT creator, COUNT(*) FROM accounts WHERE created_ts >= ?1 AND created_ts < ?2 AND creator IS NOT NULL GROUP BY creator`,
+  },
+  { id: "ever_active_accounts", title: "Accounts ever active", unit: "accounts", section: "accounts", kind: "daily", grains: D, version: 1, description: "User accounts that had voted, posted or commented at least once by the end of the day. Extra: registered user accounts." },
+  {
+    id: "posting_apps", title: "Posts and comments by app", unit: "posts", section: "content", kind: "range", grains: DW, version: 1,
+    description: "Posts and comments first published in the period, by writing app (json_metadata.app). Dimension: app. Extra: authors.",
+    sql: `SELECT COALESCE(app, 'unknown') AS dim, COUNT(*) AS value, json_object('authors', COUNT(DISTINCT author)) AS extra FROM posts
+          WHERE kind IN ('artwork','blog','reply','other') AND created_ts >= ?1 AND created_ts < ?2 GROUP BY 1`,
+  },
+  {
+    id: "custom_json_accounts", title: "custom_json accounts by id", unit: "accounts", section: "chain", kind: "range", grains: DW, version: 1,
+    description: "Distinct accounts that signed custom_json, per id: how many people use each app.",
+    sql: `SELECT COALESCE(sub, '') AS dim, COUNT(DISTINCT account) AS value FROM op_log WHERE type = 'custom_json' AND ts >= ?1 AND ts < ?2 GROUP BY 1`,
+  },
+  {
+    id: "tx_per_block", title: "Transactions per block", unit: "transactions", section: "chain", kind: "range", grains: H, version: 1,
+    description: "Average (dimension avg) and maximum (dimension max) transactions in a block.",
+    sql: `SELECT 'avg' AS dim, AVG(tx_count) AS value FROM blocks WHERE ts >= ?1 AND ts < ?2
+          UNION ALL SELECT 'max', MAX(tx_count) FROM blocks WHERE ts >= ?1 AND ts < ?2`,
+  },
+  { id: "portal_subscribers", title: "Portal subscribers", unit: "accounts", section: "portals", kind: "daily", grains: D, version: 1, description: "Subscribers of each portal at the end of the day, from subscribe and unsubscribe operations. Dimension: portal." },
+  {
+    id: "tags_used", title: "Posts by tag", unit: "posts", section: "content", kind: "counter", grains: H, version: 1, noTotal: true,
+    description: "Top-level posts first published with each tag. Dimension: tag.",
+    sql: `SELECT CAST(j.value AS TEXT) AS dim, COUNT(*) AS value FROM posts p, json_each(p.tags) j
+          WHERE p.kind IN ('artwork','blog') AND p.tags IS NOT NULL AND p.created_ts >= ?1 AND p.created_ts < ?2 GROUP BY 1`,
+  },
+  { id: "accounts_by_band", title: "Accounts by Pixa Power band", unit: "accounts", section: "economy", kind: "daily", grains: D, version: 1, description: "User accounts per own-stake band: <1k, 1k-10k, 10k-100k, 100k-1M, 1M+ PXP. Extra: inactive (no post, comment or vote in 30 days), and the same counts by effective stake (delegations included)." },
+  { id: "stake_by_band", title: "Pixa Power by band", unit: "ratio", section: "economy", kind: "daily", grains: D, version: 1, description: "Share of user Pixa Power held in each band. Extra: PXP in the band, PXP of its inactive accounts and that share." },
+  {
+    id: "payouts", title: "Payouts", unit: "PXS", section: "rewards", kind: "counter", grains: H, version: 1,
+    description: "Payout value of posts and comments paid, by payout time. Dimensions: artwork, blog, reply.",
+    sql: `SELECT '' AS dim, COALESCE(SUM(total_payout_pxs), 0) / 1e3 AS value FROM posts WHERE paid = 1 AND payout_ts >= ?1 AND payout_ts < ?2
+          UNION ALL SELECT kind, SUM(total_payout_pxs) / 1e3 FROM posts WHERE paid = 1 AND payout_ts >= ?1 AND payout_ts < ?2 GROUP BY kind`,
+  },
+  { id: "payout_stats_30d", title: "Payout per post, 30 days", unit: "PXS", section: "rewards", kind: "daily", grains: D, version: 1, description: "Highest, average and median payout of top-level posts paid in the 30 days ending that day. Dimensions all, artwork and blog, each with :max, :avg and :median. Extra on :max: the post." },
+
+  // ------------------------------------------------------------------ artwork
+  {
+    id: "artists", title: "Artists", unit: "accounts", section: "artwork", kind: "range", grains: DW, version: 1,
+    description: "Accounts that published an artwork in the period. Dimension new: published their first artwork.",
+    sql: `SELECT '' AS dim, COUNT(DISTINCT author) AS value FROM posts WHERE kind = 'artwork' AND created_ts >= ?1 AND created_ts < ?2
+          UNION ALL SELECT 'new', COUNT(*) FROM accounts WHERE first_artwork_ts >= ?1 AND first_artwork_ts < ?2`,
+  },
+  {
+    id: "artwork_formats", title: "Artwork formats", unit: "artworks", section: "artwork", kind: "range", grains: DW, version: 1,
+    description: "Artworks by canvas size (longest side, pixels) and by data-URI size. Dimensions canvas:<=32 to canvas:>512, bytes:<1KB to bytes:>=100KB.",
+    sql: `SELECT 'canvas:' || CASE WHEN MAX(width, height) <= 32 THEN '<=32' WHEN MAX(width, height) <= 64 THEN '<=64' WHEN MAX(width, height) <= 128 THEN '<=128'
+                 WHEN MAX(width, height) <= 256 THEN '<=256' WHEN MAX(width, height) <= 512 THEN '<=512' ELSE '>512' END AS dim, COUNT(*) AS value
+          FROM posts WHERE kind = 'artwork' AND width IS NOT NULL AND height IS NOT NULL AND created_ts >= ?1 AND created_ts < ?2 GROUP BY 1
+          UNION ALL SELECT 'bytes:' || CASE WHEN body_bytes < 1024 THEN '<1KB' WHEN body_bytes < 10240 THEN '1-10KB' WHEN body_bytes < 102400 THEN '10-100KB' ELSE '>=100KB' END, COUNT(*)
+          FROM posts WHERE kind = 'artwork' AND body_bytes IS NOT NULL AND created_ts >= ?1 AND created_ts < ?2 GROUP BY 1`,
+  },
+  { id: "artwork_engagement_7d", title: "Engagement per artwork, 7 days", unit: "votes", section: "artwork", kind: "daily", grains: D, version: 1, description: "Median votes (dimension votes) and comments (dimension comments) each artwork published that day received within 7 days, the author's own excluded. Computed 7 days later. Extra: artworks." },
+  { id: "top_artists_30d", title: "Top artists, 30 days", unit: "accounts", section: "artwork", kind: "daily", grains: D, version: 1, description: "Artists paid author rewards on artworks in the 30 days ending that day. Extra: the top 10 by rewards (PIXA equivalent) and by distinct voters on artworks published in those days." },
+  { id: "top_curators_30d", title: "Top curators, 30 days", unit: "accounts", section: "artwork", kind: "daily", grains: D, version: 1, description: "Curators paid in the 30 days ending that day. Extra: the top 10 by curation rewards (PXP) and by artworks upvoted." },
 ];
 
 export const METRIC_BY_ID = new Map(METRICS.map((m) => [m.id, m]));

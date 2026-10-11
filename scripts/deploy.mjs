@@ -50,9 +50,9 @@ console.log(apiOut.split("\n").filter((l) => /Uploaded|Deployed|https:\/\/|Curre
 ok(`${names.api} ${dry.length ? "bundled (dry run)" : "deployed"}`);
 
 if (!args["dry-run"]) {
-  const url = apiOut.match(/https:\/\/\S+/)?.[0] ?? (env === "production" ? "https://tower.pixa.org" : "(see workers.dev URL above)");
+  const url = apiOut.match(/https:\/\/\S+/)?.[0] ?? (env === "production" ? "https://tower-api.p1x4.workers.dev" : "https://tower-api-staging.p1x4.workers.dev");
   step("Done");
-  console.log(`  The scanner starts on the next 5-minute cron and backfills from START_BLOCK.`);
+  console.log(`  The scanner starts on the first call to /v1/status (or the next cron) and backfills from START_BLOCK.`);
   console.log(`  Watch it:   curl ${url}/v1/status`);
   console.log(`  Logs:       npx wrangler tail ${names.core}`);
   console.log(`  Overview:   curl ${url}/v1/overview   (after the first snapshot, within 5 minutes)`);

@@ -46,6 +46,8 @@ interface NodeState {
 
 export interface ChainClientOptions {
   timeoutMs?: number;
+  /** Timeout of block-range and virtual-operation calls, which return up to 8 MB (default 30 s). */
+  rangeTimeoutMs?: number;
   demoteMs?: number;
   fetcher?: typeof fetch;
   log?: (msg: string, data?: Record<string, unknown>) => void;
@@ -54,6 +56,7 @@ export interface ChainClientOptions {
 export class ChainClient {
   private nodes: NodeState[];
   private timeoutMs: number;
+  private rangeTimeoutMs: number;
   private demoteMs: number;
   private fetcher: typeof fetch;
   private log: (msg: string, data?: Record<string, unknown>) => void;
@@ -65,6 +68,7 @@ export class ChainClient {
     if (urls.length === 0) throw new Error("ChainClient needs at least one node");
     this.nodes = urls.map((url) => ({ url, demotedUntil: 0, errors: 0, lastHead: 0, lastMs: 0 }));
     this.timeoutMs = opts.timeoutMs ?? 10_000;
+    this.rangeTimeoutMs = opts.rangeTimeoutMs ?? Math.max(this.timeoutMs, 30_000);
     this.demoteMs = opts.demoteMs ?? 5 * 60_000;
     this.fetcher = opts.fetcher ?? ((input, init) => fetch(input, init));
     this.log = opts.log ?? (() => {});
@@ -160,7 +164,7 @@ export class ChainClient {
     const r = await this.call<{ blocks: RawBlock[] }>(
       "block_api.get_block_range",
       { starting_block_num: start, count },
-      { timeoutMs: Math.max(this.timeoutMs, 30_000) },
+      { timeoutMs: this.rangeTimeoutMs },
     );
     return { blocks: r.blocks ?? [], bytes: this.lastBytes, node: this.lastNode };
   }
@@ -193,7 +197,7 @@ export class ChainClient {
       const r = await this.call<{ ops: RawVop[]; next_block_range_begin: number; next_operation_begin: number | string }>(
         "account_history_api.enum_virtual_ops",
         params,
-        { timeoutMs: Math.max(this.timeoutMs, 30_000) },
+        { timeoutMs: this.rangeTimeoutMs },
       );
       out.push(...(r.ops ?? []));
       const nextOp = r.next_operation_begin;

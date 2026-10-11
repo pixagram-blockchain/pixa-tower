@@ -4,6 +4,7 @@
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "tower-core",
   "main": "src/index.ts",
+  "account_id": "8ce9136b3877bf436c05be273fcc90e7",
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
@@ -70,7 +71,7 @@
         "VERIFY_SECOND_NODE": "true",
         "ARCHIVE_RAW": "false",
         "BALANCE_FULL_REFRESH_MAX": "20000",
-        "PUBLIC_BASE_URL": ""
+        "PUBLIC_BASE_URL": "https://tower-api-staging.p1x4.workers.dev"
       },
       "triggers": { "crons": ["*/5 * * * *", "7 * * * *", "15 0 * * *"] },
       "durable_objects": { "bindings": [{ "name": "SCANNER", "class_name": "Scanner" }] },
@@ -105,7 +106,7 @@
         "VERIFY_SECOND_NODE": "true",
         "ARCHIVE_RAW": "true",
         "BALANCE_FULL_REFRESH_MAX": "20000",
-        "PUBLIC_BASE_URL": "https://tower.pixa.org"
+        "PUBLIC_BASE_URL": "https://tower-api.p1x4.workers.dev"
       },
       "triggers": { "crons": ["*/5 * * * *", "7 * * * *", "15 0 * * *"] },
       "durable_objects": { "bindings": [{ "name": "SCANNER", "class_name": "Scanner" }] },

@@ -2,8 +2,7 @@
 // It has no public route: the API Worker reaches it through a service binding for admin calls.
 
 import {
-  ChainClient, evaluateThresholds, ingest, loadConfig, processInvariants, recompute, reviewActions, runDaily, runHourly,
-  snapshot, syncMetricDefs, webhookNotifier, type AlertEvent,
+  buildReport, ChainClient, ingest, loadConfig, recompute, recomputeHistory, REPORT_KINDS, type ReportKind, type ReportPeriod,
 } from "@tower/core";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { log, type Env, type Job } from "./env";
@@ -12,72 +11,12 @@ import { log, type Env, type Job } from "./env";
 async function sendAll(queue: Queue<Job>, parts: { body: Job }[]) {
   for (let i = 0; i < parts.length; i += 100) await queue.sendBatch(parts.slice(i, i + 100));
 }
-import { Scanner } from "./scanner";
+import { Scanner, type JobName } from "./scanner";
+import { archiveReport } from "./jobs";
 
 export { Scanner };
 
 const scanner = (env: Env) => env.SCANNER.get(env.SCANNER.idFromName("main")) as unknown as DurableObjectStub<Scanner>;
-
-async function fiveMinutes(env: Env, controller: ScheduledController) {
-  const cfg = loadConfig(env);
-  const client = new ChainClient(cfg.nodes, { log });
-  const now = Math.floor(controller.scheduledTime / 1000);
-
-  await scanner(env).kick();
-
-  // Full account refresh every run on a small chain; once a day above BALANCE_FULL_REFRESH_MAX accounts.
-  const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM balances`).first<{ n: number }>();
-  const minuteOfDay = Math.floor((now % 86400) / 60);
-  const refreshBalances = (count?.n ?? 0) <= cfg.balanceFullRefreshMax || (minuteOfDay >= 10 && minuteOfDay < 15);
-
-  try {
-    const overview = await snapshot(env.DB, client, cfg, { refreshBalances, now });
-    await env.CACHE.put("overview", JSON.stringify(overview), { expirationTtl: 3600 });
-  } catch (e) {
-    log("snapshot_error", { error: String((e as Error).message ?? e) });
-  }
-
-  try {
-    const r = await runHourly(env.DB, cfg, { maxHours: 72 });
-    if (r.hours) log("rollup_hourly", r);
-  } catch (e) {
-    log("rollup_error", { error: String((e as Error).message ?? e) });
-  }
-
-  try {
-    const ingested = await env.DB.prepare(`SELECT block_ts FROM cursor WHERE name = 'scanner'`).first<{ block_ts: number }>();
-    const events: AlertEvent[] = [...(await processInvariants(env.DB)), ...(await evaluateThresholds(env.DB, ingested?.block_ts ?? now))];
-    if (events.length) {
-      log("alerts", { events: events.map((e) => ({ kind: e.kind, key: e.key, severity: e.severity })) });
-      await webhookNotifier(env).send(events);
-    }
-  } catch (e) {
-    log("alerts_error", { error: String((e as Error).message ?? e) });
-  }
-}
-
-async function hourly(env: Env) {
-  const cfg = loadConfig(env);
-  await syncMetricDefs(env.DB);
-  // Daily metrics catch up hourly during a backfill; once caught up this does nothing until midnight.
-  const r = await runDaily(env.DB, cfg, { maxDays: 10 });
-  if (r.days) log("rollup_daily", r);
-}
-
-async function daily(env: Env, now: number) {
-  const cfg = loadConfig(env);
-  await runDaily(env.DB, cfg, { maxDays: 10 });
-  const ingested = await env.DB.prepare(`SELECT block_ts FROM cursor WHERE name = 'scanner'`).first<{ block_ts: number }>();
-  await reviewActions(env.DB, ingested?.block_ts ?? now);
-  // Retention.
-  await env.DB.batch([
-    env.DB.prepare(`DELETE FROM op_log WHERE ts < ?`).bind(now - 400 * 86400),
-    env.DB.prepare(`DELETE FROM chain_snapshots WHERE ts < ? AND ts % 3600 >= 300`).bind(now - 30 * 86400),
-    env.DB.prepare(`DELETE FROM witness_snapshots WHERE ts < ? AND ts % 3600 >= 300`).bind(now - 30 * 86400),
-    env.DB.prepare(`DELETE FROM metric_rollup WHERE grain = 'hour' AND bucket < ?`).bind(now - 400 * 86400),
-  ]);
-  log("daily_done", {});
-}
 
 export default class TowerCore extends WorkerEntrypoint<Env> {
   override async fetch(request: Request): Promise<Response> {
@@ -86,18 +25,12 @@ export default class TowerCore extends WorkerEntrypoint<Env> {
     return new Response("tower-core has no public routes; use the API worker", { status: 404 });
   }
 
-  override async scheduled(controller: ScheduledController): Promise<void> {
-    const now = Math.floor(controller.scheduledTime / 1000);
-    switch (controller.cron) {
-      case "15 0 * * *":
-        await daily(this.env, now);
-        break;
-      case "7 * * * *":
-        await hourly(this.env);
-        break;
-      default:
-        await fiveMinutes(this.env, controller);
-    }
+  // The crons are a safety net: they restart the scanner loop if it stopped, and run any job that is due.
+  // The loop itself runs the jobs on time, so a missing or late cron changes nothing.
+  override async scheduled(): Promise<void> {
+    const stub = scanner(this.env);
+    await stub.kick();
+    await stub.runDue();
   }
 
   override async queue(batch: MessageBatch<Job>): Promise<void> {
@@ -105,7 +38,10 @@ export default class TowerCore extends WorkerEntrypoint<Env> {
     for (const msg of batch.messages) {
       const job = msg.body;
       try {
-        if (job.type === "recompute") {
+        if (job.type === "recompute" && job.metric === "account_history") {
+          const r = await recomputeHistory(this.env.DB, job.from, job.to);
+          log("recompute_done", { ...job, ...r });
+        } else if (job.type === "recompute") {
           // Large ranges are split so each message stays within one invocation's limits.
           const span = 3 * 86400;
           if (job.to - job.from > span && this.env.JOBS) {
@@ -154,11 +90,32 @@ export default class TowerCore extends WorkerEntrypoint<Env> {
   async scannerRewind(block: number) {
     return scanner(this.env).rewind(block);
   }
-  async runNow(job: "snapshot" | "hourly" | "daily") {
-    const now = Math.floor(Date.now() / 1000);
-    if (job === "snapshot") await fiveMinutes(this.env, { scheduledTime: Date.now(), cron: "*/5 * * * *", noRetry() {} } as ScheduledController);
-    if (job === "hourly") await hourly(this.env);
-    if (job === "daily") await daily(this.env, now);
-    return { ok: true, job };
+  /** A report built now (the API serves stored reports itself, and asks here for open periods). */
+  async liveReport(kind: ReportKind, period: ReportPeriod, start: number) {
+    return buildReport(this.env.DB, loadConfig(this.env), kind, period, start);
+  }
+  /** Replace stored reports of one period (all kinds, or one), e.g. after a replay fixed the data. */
+  async rebuildReport(kind: ReportKind | null, period: ReportPeriod, start: number) {
+    const cfg = loadConfig(this.env);
+    const kinds = kind ? [kind] : REPORT_KINDS;
+    const out: string[] = [];
+    for (const k of kinds) {
+      const r = await buildReport(this.env.DB, cfg, k, period, start);
+      if (!r.json.complete) continue; // an open period is never stored, and a stored one is kept
+      const json = JSON.stringify(r.json);
+      await this.env.DB.prepare(
+        `INSERT INTO reports (kind, period, bucket, json, md, created_at) VALUES (?,?,?,?,?,?)
+         ON CONFLICT(kind, period, bucket) DO UPDATE SET json = excluded.json, md = excluded.md, created_at = excluded.created_at`,
+      ).bind(k, period, start, json, r.md, Math.floor(Date.now() / 1000)).run();
+      await archiveReport(this.env, k, period, start, json, r.md);
+      out.push(k);
+    }
+    return { rebuilt: out, period, start };
+  }
+  /** Run a job now, through the scanner so it never overlaps a scheduled one. */
+  async runNow(job: JobName) {
+    const stub = scanner(this.env);
+    await stub.kick();
+    return stub.runJob(job);
   }
 }

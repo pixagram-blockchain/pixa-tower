@@ -16,6 +16,8 @@
 //   node scripts/admin.mjs ack 12 "expected during backfill" [--close]
 //   node scripts/admin.mjs action --alert 12 --lever witness_vote --description "Unvoted witness X" [--tx abc]
 //   node scripts/admin.mjs threshold capture_cost '{"dim":"majority","grain":"hour","op":"lt","amber":5000000,"red":1}'
+//   node scripts/admin.mjs report witnesses week 2026-10-05 [--md]     (read a report; no admin access needed)
+//   node scripts/admin.mjs rebuild-report week 2026-10-05 [witnesses]  (replace a stored report)
 
 import { parseArgs } from "./lib.mjs";
 
@@ -83,7 +85,16 @@ switch (cmd) {
   case "threshold":
     await call("PUT", `/v1/admin/thresholds/${a}`, JSON.parse(b ?? "{}"));
     break;
+  case "report": {
+    const path = `/v1/reports/${a}?period=${b ?? "week"}${c ? `&date=${c}` : ""}${args.md ? "&format=md" : ""}`;
+    if (args.md) console.log(await (await fetch(base + path, { headers })).text());
+    else await call("GET", path);
+    break;
+  }
+  case "rebuild-report":
+    await call("POST", "/v1/admin/reports/rebuild", { period: a, date: b, kind: c });
+    break;
   default:
-    console.log("commands: status scanner pause resume rewind replay recompute run alerts ack action threshold (see the header of this file)");
+    console.log("commands: status scanner pause resume rewind replay recompute run alerts ack action threshold report rebuild-report (see the header of this file)");
     process.exit(cmd ? 1 : 0);
 }

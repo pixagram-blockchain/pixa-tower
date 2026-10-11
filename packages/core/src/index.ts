@@ -12,3 +12,7 @@ export * from "./rpc";
 export * from "./snapshot";
 export * from "./sql";
 export * from "./time";
+export * from "./prices";
+export * from "./stats";
+export * from "./history";
+export * from "./reports";

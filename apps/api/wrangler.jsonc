@@ -4,6 +4,7 @@
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "tower-api",
   "main": "src/index.ts",
+  "account_id": "8ce9136b3877bf436c05be273fcc90e7",
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true, "head_sampling_rate": 0.1 },
@@ -28,7 +29,7 @@
       "name": "tower-api-staging",
       "workers_dev": true,
       "vars": {
-        "PUBLIC_BASE_URL": "",
+        "PUBLIC_BASE_URL": "https://tower-api-staging.p1x4.workers.dev",
         "ACCESS_TEAM_DOMAIN": "",
         "ACCESS_AUD": "",
         "STALE_RED_BLOCKS": "1200"
@@ -43,10 +44,11 @@
     },
     "production": {
       "name": "tower-api",
-      "workers_dev": false,
-      "routes": [{ "pattern": "tower.pixa.org", "custom_domain": true }],
+      "workers_dev": true,
+      // To move to a custom domain later: set workers_dev false and add
+      // "routes": [{ "pattern": "tower.pixa.org", "custom_domain": true }] (the zone must be in this account).
       "vars": {
-        "PUBLIC_BASE_URL": "https://tower.pixa.org",
+        "PUBLIC_BASE_URL": "https://tower-api.p1x4.workers.dev",
         "ACCESS_TEAM_DOMAIN": "__ACCESS_TEAM_DOMAIN__",
         "ACCESS_AUD": "__ACCESS_AUD__",
         "STALE_RED_BLOCKS": "1200"

@@ -4,7 +4,9 @@
 import type { TowerConfig } from "./config";
 import { gini, median, nakamoto, PXP_BUCKETS, pxpBucket, topShare } from "./formulas";
 import { METRICS, METRIC_BY_ID, type MetricDef } from "./metrics";
+import { pixaEq, pricesAt, vestsRatio } from "./prices";
 import { all, first, type Stmt } from "./sql";
+import { DAILY_STATS, REFRESHED_DAILY } from "./stats";
 import { bucketEnd, bucketStart, DAY, type Grain, HOUR } from "./time";
 
 export interface MetricRow {
@@ -80,6 +82,14 @@ function sqlFor(def: MetricDef, cfg: TowerConfig): string | null {
     return `SELECT '' AS dim, COALESCE(SUM(amount), 0) / 1e3 AS value FROM transfers WHERE receiver IN (${list}) AND asset IN ('PIXA','PXS') AND ts >= ?1 AND ts < ?2
             UNION ALL SELECT receiver, SUM(amount) / 1e3 FROM transfers WHERE receiver IN (${list}) AND asset IN ('PIXA','PXS') AND ts >= ?1 AND ts < ?2 GROUP BY receiver`;
   }
+  if (def.id === "exchange_netflow") {
+    if (cfg.exchangeAccounts.size === 0) return null;
+    const list = [...cfg.exchangeAccounts].map((a) => `'${a.replace(/'/g, "''")}'`).join(",");
+    const net = (asset: string) =>
+      `(COALESCE(SUM(CASE WHEN receiver IN (${list}) THEN amount ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN sender IN (${list}) THEN amount ELSE 0 END), 0)) / 1e3 AS value
+       FROM transfers WHERE asset = '${asset}' AND op IN ('transfer','fill_recurrent_transfer') AND (receiver IN (${list}) OR sender IN (${list})) AND ts >= ?1 AND ts < ?2`;
+    return `SELECT 'pixa' AS dim, ${net("PIXA")} UNION ALL SELECT 'pxs', ${net("PXS")}`;
+  }
   if (def.id === "dpf_paid") {
     // '' = paid out to receivers other than the fund; payments to the fund are the return proposal's.
     const fund = `'${cfg.dpfAccount.replace(/'/g, "''")}'`;
@@ -106,7 +116,7 @@ async function runSqlMetrics(db: D1Database, cfg: TowerConfig, defs: MetricDef[]
       rows.push({ metric: def.id, grain, dim, bucket, value: row.value, extra: row.extra ?? undefined });
     }
     // Counters with no events still record 0 for the total, so charts show a flat line, not a gap.
-    if (def.kind === "counter" && !seen.has("") && !["transfers_volume", "conversions", "custom_json_ops", "portal_subscriptions"].includes(def.id)) {
+    if (def.kind === "counter" && !seen.has("") && !def.noTotal) {
       rows.push({ metric: def.id, grain, dim: "", bucket, value: 0 });
     }
   });
@@ -126,25 +136,33 @@ export async function computeHour(db: D1Database, cfg: TowerConfig, hour: number
   await writeBuckets(db, rows, defs, "hour", hour);
 }
 
-/** Day, week or month bucket: counters summed from hours, range metrics run over the whole range. */
-export async function computeAggregate(db: D1Database, cfg: TowerConfig, grain: Exclude<Grain, "hour">, bucket: number) {
+/**
+ * Day, week, month or year bucket: counters summed from finer rows (hours; months for a year), range metrics
+ * run over the whole range. A year's range metrics scan a whole year of events, so they run once a day
+ * (runDaily) rather than with every hourly pass: `ranges: false` skips them.
+ */
+export async function computeAggregate(db: D1Database, cfg: TowerConfig, grain: Exclude<Grain, "hour">, bucket: number, opts: { ranges?: boolean } = {}) {
   const end = bucketEnd(bucket, grain);
   const counters = METRICS.filter((m) => m.kind === "counter" && m.grains.includes(grain));
   const ranges = METRICS.filter((m) => m.kind === "range" && m.grains.includes(grain));
+  const source = grain === "year" ? "month" : "hour";
   const stmts: Stmt[] = counters.map((d) => clearBucket(d.id, grain, bucket));
   const ids = counters.map((c) => `'${c.id}'`).join(",");
   stmts.push({
     sql: `INSERT INTO metric_rollup (metric, grain, dim, bucket, value, extra, def_version, computed_at)
           SELECT metric, ?, dim, ?, SUM(value), NULL, MAX(def_version), ? FROM metric_rollup
-          WHERE grain = 'hour' AND bucket >= ? AND bucket < ? AND metric IN (${ids})
+          WHERE grain = '${source}' AND bucket >= ? AND bucket < ? AND metric IN (${ids})
           GROUP BY metric, dim
           ON CONFLICT(metric, grain, dim, bucket) DO UPDATE SET value=excluded.value, def_version=excluded.def_version, computed_at=excluded.computed_at`,
     params: [grain, bucket, nowSec(), bucket, end],
   });
   await batch(db, stmts);
+  if (opts.ranges === false) return;
   const rows = await runSqlMetrics(db, cfg, ranges, grain, bucket);
   await writeBuckets(db, rows, ranges, grain, bucket);
 }
+
+const AGG_ORDER: Record<string, number> = { day: 0, week: 1, month: 2, year: 3 };
 
 // ------------------------------------------------------------------ state
 
@@ -171,11 +189,18 @@ async function genesisTime(db: D1Database): Promise<number | null> {
   return r?.ts ?? null;
 }
 
+/** Stop time of a catch-up loop given a time budget in milliseconds (none: no limit). */
+export function deadlineOf(budgetMs?: number): number {
+  return budgetMs && budgetMs > 0 ? Date.now() + budgetMs : Number.POSITIVE_INFINITY;
+}
+
 /**
- * Hourly rollup with catch-up. Completes every closed hour after the last one done, up to `maxHours`,
- * then refreshes the day, week and month buckets those hours belong to (including the open ones).
+ * Hourly rollup with catch-up. Completes every closed hour after the last one done, up to `maxHours` or until
+ * `budgetMs` is spent. The day, week, month and year an hour closes are aggregated before the state moves past
+ * that hour, so a failure leaves them to the next run instead of stale for good. Buckets still open (the
+ * current day, week, month and year, and any the run stopped inside) are refreshed at the end.
  */
-export async function runHourly(db: D1Database, cfg: TowerConfig, opts: { maxHours?: number } = {}) {
+export async function runHourly(db: D1Database, cfg: TowerConfig, opts: { maxHours?: number; budgetMs?: number } = {}) {
   const ingested = await ingestedTime(db);
   if (!ingested) return { hours: 0 };
   let last = await getState(db, "hour");
@@ -185,57 +210,45 @@ export async function runHourly(db: D1Database, cfg: TowerConfig, opts: { maxHou
     last = bucketStart(g, "hour") - HOUR;
   }
   const maxHours = opts.maxHours ?? 48;
-  const touched = new Map<string, { grain: Exclude<Grain, "hour">; bucket: number }>();
+  const deadline = deadlineOf(opts.budgetMs);
+  const grains = ["day", "week", "month", "year"] as const;
+  const open = new Map<string, { grain: Exclude<Grain, "hour">; bucket: number }>();
+  const touch = (h: number) => {
+    for (const g of grains) open.set(`${g}:${bucketStart(h, g)}`, { grain: g, bucket: bucketStart(h, g) });
+  };
   let done = 0;
-  for (let h = last + HOUR; h + HOUR <= ingested && done < maxHours; h += HOUR) {
+  let aggregates = 0;
+  for (let h = last + HOUR; h + HOUR <= ingested && done < maxHours && Date.now() < deadline; h += HOUR) {
     await computeHour(db, cfg, h);
+    touch(h);
+    // Day first, then week and month, then the year (its counters are the sum of its months).
+    for (const g of grains) {
+      const b = bucketStart(h, g);
+      if (bucketEnd(b, g) !== h + HOUR) continue;
+      await computeAggregate(db, cfg, g, b, { ranges: g !== "year" });
+      open.delete(`${g}:${b}`);
+      aggregates++;
+    }
     await setState(db, "hour", h);
-    for (const g of ["day", "week", "month"] as const) touched.set(`${g}:${bucketStart(h, g)}`, { grain: g, bucket: bucketStart(h, g) });
+    last = h;
     done++;
   }
-  // The open hour, so the dashboard's current hour is never empty.
+  // The open hour, so the dashboard's current hour is never empty, even while older hours catch up.
   const openHour = bucketStart(ingested, "hour");
-  if (done < maxHours) {
+  if (openHour > last) {
     await computeHour(db, cfg, openHour);
-    for (const g of ["day", "week", "month"] as const) touched.set(`${g}:${bucketStart(openHour, g)}`, { grain: g, bucket: bucketStart(openHour, g) });
+    touch(openHour);
   }
-  for (const t of touched.values()) await computeAggregate(db, cfg, t.grain, t.bucket);
-  return { hours: done, aggregates: touched.size };
+  const order = [...open.values()].sort((a, b) => AGG_ORDER[a.grain] - AGG_ORDER[b.grain] || a.bucket - b.bucket);
+  for (const t of order) await computeAggregate(db, cfg, t.grain, t.bucket, { ranges: t.grain !== "year" });
+  return { hours: done, aggregates: aggregates + open.size };
 }
 
 // ------------------------------------------------------------------ daily metrics
 
-interface Prices {
-  vestsToPixa: number;
-  pixaPerPxs: number;
-}
+export type DailyFn = (ctx: DailyCtx) => Promise<{ dim?: string; value: number | null; extra?: unknown }[] | null>;
 
-/** Prices near `ts`: the chain's median feed from the nearest snapshot, else the median of each witness's latest feed. */
-async function pricesAt(db: D1Database, ts: number): Promise<Prices> {
-  type Snap = { vesting_fund_pixa: number; vesting_shares: number; feed_base: number | null; feed_quote: number | null };
-  const cols = `SELECT vesting_fund_pixa, vesting_shares, feed_base, feed_quote FROM chain_snapshots`;
-  const near = await first<Snap>(db, `${cols} WHERE ts <= ? AND ts > ? ORDER BY ts DESC LIMIT 1`, ts, ts - 2 * DAY);
-  const any = near ?? (await first<Snap>(db, `${cols} WHERE ts <= ? ORDER BY ts DESC LIMIT 1`, ts)) ?? (await first<Snap>(db, `${cols} ORDER BY ts ASC LIMIT 1`));
-  const vestsToPixa = any && any.vesting_shares ? (any.vesting_fund_pixa / 1e3) / (any.vesting_shares / 1e6) : 1;
-  if (near?.feed_base && near.feed_quote) return { vestsToPixa, pixaPerPxs: near.feed_quote / near.feed_base };
-  const feeds = await all<{ p: number }>(
-    db,
-    `SELECT f.quote * 1.0 / f.base AS p FROM feeds f
-     JOIN (SELECT witness, MAX(ts) AS t FROM feeds WHERE ts <= ?1 AND ts > ?1 - 604800 GROUP BY witness) l ON l.witness = f.witness AND l.t = f.ts
-     WHERE f.base > 0`,
-    ts,
-  );
-  const m = median(feeds.map((f) => f.p));
-  if (m) return { vestsToPixa, pixaPerPxs: m };
-  return { vestsToPixa, pixaPerPxs: any?.feed_base && any.feed_quote ? any.feed_quote / any.feed_base : 0 };
-}
-
-const pixaEq = (p: Prices, alias = "") =>
-  `(${alias}pixa / 1e3 + ${alias}pxs / 1e3 * ${p.pixaPerPxs} + ${alias}vests / 1e6 * ${p.vestsToPixa})`;
-
-type DailyFn = (ctx: DailyCtx) => Promise<{ dim?: string; value: number | null; extra?: unknown }[] | null>;
-
-interface DailyCtx {
+export interface DailyCtx {
   db: D1Database;
   cfg: TowerConfig;
   day: number; // bucket start
@@ -246,7 +259,14 @@ interface DailyCtx {
 
 const USERS = `is_system = 0 AND is_portal = 0`;
 
-const DAILY: Record<string, { fn: DailyFn; lagDays?: number; current?: boolean; grain?: Grain }> = {
+export interface DailySpec {
+  fn: DailyFn;
+  lagDays?: number; // computed for the day this many days earlier
+  current?: boolean; // reads current-state tables: only computed for a day that just closed
+  grain?: Grain; // week: weekly cohort metric
+}
+
+const DAILY_BASE: Record<string, DailySpec> = {
   stickiness: {
     fn: async ({ db, day, end }) => {
       const r = await first<{ dau: number; mau: number }>(
@@ -613,12 +633,20 @@ const DAILY: Record<string, { fn: DailyFn; lagDays?: number; current?: boolean; 
     },
   },
   isolated_active_accounts: {
+    // Followed at the end of the day: each follower's last follow transition before then (follow_events), so a
+    // past day keeps its value when recomputed, unlike the current follows table.
     fn: async ({ db, end }) => {
       const r = await first<{ n: number; active: number }>(
         db,
-        `SELECT COUNT(*) AS active, SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM follows f WHERE f.following = x.account AND f.what = 'blog') THEN 1 ELSE 0 END) AS n
+        `WITH followed AS (
+           SELECT DISTINCT following AS account FROM (
+             SELECT following, what, ROW_NUMBER() OVER (PARTITION BY follower, following ORDER BY block DESC, pos DESC, idx DESC) AS rn
+             FROM follow_events WHERE ts < ?2
+           ) WHERE rn = 1 AND what = 'blog'
+         )
+         SELECT COUNT(*) AS active, SUM(CASE WHEN x.account NOT IN (SELECT account FROM followed) THEN 1 ELSE 0 END) AS n
          FROM (SELECT DISTINCT o.account FROM op_log o JOIN accounts a ON a.name = o.account
-               WHERE a.is_system = 0 AND a.is_portal = 0 AND o.ts >= ? AND o.ts < ?) x`,
+               WHERE a.is_system = 0 AND a.is_portal = 0 AND o.ts >= ?1 AND o.ts < ?2) x`,
         end - 30 * DAY, end,
       );
       return [{ value: r?.n ?? 0, extra: r }];
@@ -660,12 +688,7 @@ const DAILY: Record<string, { fn: DailyFn; lagDays?: number; current?: boolean; 
   },
 };
 
-async function vestsRatio(db: D1Database): Promise<number> {
-  const r = await first<{ vesting_fund_pixa: number; vesting_shares: number }>(
-    db, `SELECT vesting_fund_pixa, vesting_shares FROM chain_snapshots ORDER BY ts DESC LIMIT 1`,
-  );
-  return r && r.vesting_shares ? (r.vesting_fund_pixa / 1e3) / (r.vesting_shares / 1e6) : 1;
-}
+const DAILY: Record<string, DailySpec> = { ...DAILY_BASE, ...DAILY_STATS };
 
 /** Compute every daily metric for one closed day (and lagged ones for earlier days). */
 export async function computeDay(db: D1Database, cfg: TowerConfig, day: number, ingested: number, wallNow = nowSec(), only?: string) {
@@ -699,24 +722,50 @@ async function refreshCohorts(db: D1Database, cfg: TowerConfig, ingested: number
   }
 }
 
-/** Daily rollup with catch-up, up to `maxDays` closed days per run. */
-export async function runDaily(db: D1Database, cfg: TowerConfig, opts: { maxDays?: number; now?: number } = {}) {
+/** Day-grain metrics whose past values keep changing (accounts activate later): recomputed for the last N days. */
+async function refreshRecentDays(db: D1Database, cfg: TowerConfig, ingested: number, days = 30) {
+  const lastClosed = bucketStart(ingested, "day") - DAY;
+  for (let i = 0; i < days; i++) {
+    const d = lastClosed - i * DAY;
+    for (const id of REFRESHED_DAILY) {
+      const rows = await DAILY[id].fn({ db, cfg, day: d, end: d + DAY, ingested, isRecent: false });
+      if (rows) await replaceBucket(db, id, "day", d, rows.map((r) => ({ dim: r.dim ?? "", value: r.value, extra: r.extra })));
+    }
+  }
+}
+
+/**
+ * Daily rollup with catch-up, up to `maxDays` closed days per run or until `budgetMs` is spent. Returns the days it
+ * closed, oldest first.
+ */
+export async function runDaily(db: D1Database, cfg: TowerConfig, opts: { maxDays?: number; now?: number; budgetMs?: number } = {}) {
+  const deadline = deadlineOf(opts.budgetMs);
   const ingested = await ingestedTime(db);
-  if (!ingested) return { days: 0 };
+  if (!ingested) return { days: 0, closed: [] as number[] };
   let last = await getState(db, "day");
   if (last === null) {
     const g = await genesisTime(db);
-    if (!g) return { days: 0 };
+    if (!g) return { days: 0, closed: [] as number[] };
     last = bucketStart(g, "day") - DAY;
   }
-  let days = 0;
-  for (let d = last + DAY; d + DAY <= ingested && days < (opts.maxDays ?? 7); d += DAY) {
+  // A day closes only once the hourly rollup has finished it: reports and some daily metrics read its rows.
+  const hourDone = await getState(db, "hour");
+  if (hourDone === null) return { days: 0, closed: [] as number[] };
+  const limit = Math.min(ingested, hourDone + HOUR);
+  const closed: number[] = [];
+  for (let d = last + DAY; d + DAY <= limit && closed.length < (opts.maxDays ?? 7) && Date.now() < deadline; d += DAY) {
     await computeDay(db, cfg, d, ingested, opts.now);
     await setState(db, "day", d);
-    days++;
+    closed.push(d);
   }
-  if (days > 0) await refreshCohorts(db, cfg, ingested);
-  return { days };
+  if (closed.length > 0) {
+    await refreshCohorts(db, cfg, ingested);
+    await refreshRecentDays(db, cfg, ingested);
+    // The year's range metrics (distinct counts over the year so far), once per closed day.
+    const years = new Set(closed.map((d) => bucketStart(d, "year")));
+    for (const y of years) await computeAggregate(db, cfg, "year", y);
+  }
+  return { days: closed.length, closed };
 }
 
 /** Recompute one metric (or all SQL metrics) over a time range, e.g. after a definition change. */
@@ -734,7 +783,7 @@ export async function recompute(db: D1Database, cfg: TowerConfig, from: number, 
       }
       n++;
     }
-    for (const g of ["day", "week", "month"] as const) {
+    for (const g of ["day", "week", "month", "year"] as const) {
       for (let b = bucketStart(from, g); b < to; b = bucketEnd(b, g)) await computeAggregate(db, cfg, g, b);
     }
   }

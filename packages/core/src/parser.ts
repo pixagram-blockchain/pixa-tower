@@ -385,7 +385,8 @@ function activity(s: StmtList, op: OpCtx, cfg: TowerConfig, acc: RangeAcc, sub: 
   for (const account of new Set(actorsOf(op.type, op.value))) {
     if (typeof account !== "string" || !account) continue;
     s.add(
-      `INSERT OR IGNORE INTO op_log (block, pos, account, ts, type, sub) VALUES (?,?,?,?,?,?)`,
+      `INSERT INTO op_log (block, pos, account, ts, type, sub) VALUES (?,?,?,?,?,?)
+       ON CONFLICT(block, pos, account) DO UPDATE SET sub = excluded.sub`,
       op.block, op.pos, account, op.ts, op.type, sub,
     );
     if (!cfg.activeExcludeOps.has(op.type)) {
@@ -427,7 +428,11 @@ function amt(raw: unknown): Amount {
 async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: string) => Promise<string>, acc: RangeAcc) {
   const v = op.value;
   if (!op.virtual) {
-    const sub = op.type === "custom_json" ? String(v.id ?? "").slice(0, 64) : op.type === "comment" ? commentSub(v) : null;
+    const sub =
+      op.type === "custom_json" ? String(v.id ?? "").slice(0, 64)
+      : op.type === "comment" ? commentSub(v)
+      : op.type === "vote" ? voteSub(v.weight)
+      : null;
     activity(s, op, cfg, acc, sub);
   }
 
@@ -628,6 +633,20 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       reward(s, op, "dpf_funding", pick<string>(v, ["treasury", "fund_account"]) ?? cfg.dpfAccount, null, null,
         amountOf(v.additional_funds, "PIXA"), amountOf(v.additional_funds, "PXS"), 0);
       return;
+    case "interest":
+      ledger(s, op, "interest", v.owner, 0, amountOf(v.interest, "PXS"), 0);
+      return;
+    case "clear_null_account_balance": {
+      const cleared: unknown[] = Array.isArray(v.total_cleared) ? v.total_cleared : [];
+      ledger(s, op, "burn", "null",
+        cleared.reduce<number>((t, a) => t + amountOf(a, "PIXA"), 0),
+        cleared.reduce<number>((t, a) => t + amountOf(a, "PXS"), 0),
+        cleared.reduce<number>((t, a) => t + amountOf(a, "VESTS"), 0));
+      return;
+    }
+    case "proposal_fee":
+      ledger(s, op, "proposal_fee", v.creator ?? "", amountOf(v.fee, "PIXA"), amountOf(v.fee, "PXS"), 0);
+      return;
     case "producer_missed":
       s.add(`INSERT OR IGNORE INTO witness_missed (block, pos, ts, witness) VALUES (?,?,?,?)`, op.block, op.pos, op.ts, v.producer);
       return;
@@ -680,16 +699,33 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       market(s, op, v.current_owner, pays.amount, pays.asset, got.amount, got.asset, { counterparty: v.open_owner });
       return;
     }
-    case "limit_order_cancel":
-    case "limit_order_cancelled":
+    // Escrows carry two amounts: PIXA is stored as amount_in, PXS as amount_out; the account is the escrow's owner.
     case "escrow_transfer":
+    case "escrow_release":
+    case "escrow_rejected": {
+      const pixa = amountOf(pick(v, ["pixa_amount", "hive_amount", "steem_amount"]), "PIXA");
+      const pxs = amountOf(pick(v, ["pxs_amount", "hbd_amount", "sbd_amount"]), "PXS");
+      market(s, op, v.from ?? "", pixa, "PIXA", pxs, "PXS",
+        { escrow_id: v.escrow_id, to: v.to, agent: v.agent, who: v.who ?? null, receiver: v.receiver ?? null, fee: v.fee ?? null });
+      return;
+    }
     case "escrow_approve":
     case "escrow_dispute":
-    case "escrow_release":
     case "escrow_approved":
-    case "escrow_rejected":
-    case "collateralized_convert_immediate_conversion":
-      market(s, op, v.owner ?? v.from ?? v.seller ?? v.who ?? "", null, null, null, null, v);
+      market(s, op, v.from ?? "", null, null, null, null, v);
+      return;
+    case "collateralized_convert_immediate_conversion": {
+      const out = amt(pick(v, ["pxs_out", "hbd_out"]));
+      market(s, op, v.owner, null, null, out.amount, out.asset, { requestid: v.requestid });
+      return;
+    }
+    case "limit_order_cancelled": {
+      const back = parseAmount(v.amount_back);
+      market(s, op, v.seller ?? v.owner ?? "", null, null, back?.amount ?? null, back?.asset ?? null, { orderid: v.orderid });
+      return;
+    }
+    case "limit_order_cancel":
+      market(s, op, v.owner ?? "", null, null, null, null, { orderid: v.orderid });
       return;
     case "claim_reward_balance": {
       s.add(
@@ -741,7 +777,7 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       s.add(
         `INSERT OR IGNORE INTO witness_votes_log (block, pos, ts, voter, witness, approve, voter_vests, voter_age_days)
          VALUES (?,?,?,?,?,?,
-           (SELECT vests FROM balances WHERE account = ?4),
+           (SELECT vests + COALESCE(proxied_vests, 0) FROM balances WHERE account = ?4),
            (SELECT (?3 - created_ts) / 86400.0 FROM accounts WHERE name = ?4))`,
         op.block, op.pos, op.ts, v.account, v.witness, v.approve ? 1 : 0,
       );
@@ -772,6 +808,8 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       const fee = parseAmount(v.props?.account_creation_fee);
       if (fee) witnessChange(s, op, v.owner, "account_creation_fee", String(fee.amount));
       if (v.props?.maximum_block_size !== undefined) witnessChange(s, op, v.owner, "maximum_block_size", String(v.props.maximum_block_size));
+      const rate = pick<number>(v.props ?? {}, ["pxs_interest_rate", "hbd_interest_rate", "sbd_interest_rate"]);
+      if (rate !== undefined && rate !== null) witnessChange(s, op, v.owner, "pxs_interest_rate", String(rate));
       return;
     }
     case "witness_set_properties": {
@@ -781,6 +819,7 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       const fee = props.account_creation_fee as Amount | null | undefined;
       if (fee) witnessChange(s, op, v.owner, "account_creation_fee", String(fee.amount));
       if (props.maximum_block_size !== undefined) witnessChange(s, op, v.owner, "maximum_block_size", String(props.maximum_block_size));
+      if (props.pxs_interest_rate !== undefined) witnessChange(s, op, v.owner, "pxs_interest_rate", String(props.pxs_interest_rate));
       const rate = props.pxs_exchange_rate as { base: Amount; quote: Amount } | undefined;
       if (rate) feed(s, op, v.owner, rate.base, rate.quote);
       return;
@@ -827,6 +866,12 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
   }
 }
 
+/** Vote direction from the operation's weight: up, down, or unvote (weight 0). */
+export function voteSub(weight: unknown): "up" | "down" | "unvote" {
+  const w = Number(weight ?? 0);
+  return w > 0 ? "up" : w < 0 ? "down" : "unvote";
+}
+
 function commentSub(v: Record<string, any>): string | null {
   const meta = safeJson(v.json_metadata).value;
   const app = meta && typeof meta === "object" && typeof meta.app === "string" ? meta.app : null;
@@ -843,6 +888,13 @@ function reward(
   );
 }
 
+function ledger(s: StmtList, op: OpCtx, kind: string, account: string, pixa: number, pxs: number, vests: number) {
+  s.add(
+    `INSERT OR IGNORE INTO ledger_events (block, pos, ts, kind, account, pixa, pxs, vests) VALUES (?,?,?,?,?,?,?,?)`,
+    op.block, op.pos, op.ts, kind, account, pixa, pxs, vests,
+  );
+}
+
 function stake(s: StmtList, op: OpCtx, kind: string, account: string, counterparty: string | null, vests: number, pixa: number) {
   s.add(
     `INSERT OR IGNORE INTO stake_events (block, pos, ts, op, account, counterparty, vests, pixa, pxs) VALUES (?,?,?,?,?,?,?,?,0)`,
@@ -854,9 +906,12 @@ function market(
   s: StmtList, op: OpCtx, account: string, amountIn: number | null, assetIn: string | null,
   amountOut: number | null, assetOut: string | null, detail: unknown,
 ) {
+  // An upsert, so a re-scan fills amounts on rows written by older parsers.
   s.add(
-    `INSERT OR IGNORE INTO market_events (block, pos, ts, op, account, amount_in, asset_in, amount_out, asset_out, detail)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO market_events (block, pos, ts, op, account, amount_in, asset_in, amount_out, asset_out, detail)
+     VALUES (?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(block, pos) DO UPDATE SET account = excluded.account, amount_in = excluded.amount_in, asset_in = excluded.asset_in,
+       amount_out = excluded.amount_out, asset_out = excluded.asset_out, detail = excluded.detail`,
     op.block, op.pos, op.ts, op.type, account, amountIn, assetIn, amountOut, assetOut, JSON.stringify(detail).slice(0, 4000),
   );
 }
@@ -873,7 +928,9 @@ function feed(s: StmtList, op: OpCtx, witness: string, base: Amount, quote: Amou
 
 function witnessChange(s: StmtList, op: OpCtx, witness: string, field: string, value: unknown) {
   if (value === undefined || value === null) return;
-  // Logged only when the value differs from the previous one for this witness and field.
+  // Logged only when the value differs from the previous one for this witness and field. While older blocks are
+  // being re-read (replay_to), the previous one may not be known yet: every value is logged, and the end of the
+  // replay recomputes old values and drops those that changed nothing (applyReplayReset).
   s.add(
     `INSERT OR IGNORE INTO witness_events (block, pos, ts, witness, op, field, old_value, new_value)
      SELECT ?1, ?2, ?3, ?4, ?5, ?6, prev.new_value, ?7
@@ -881,7 +938,7 @@ function witnessChange(s: StmtList, op: OpCtx, witness: string, field: string, v
      LEFT JOIN (SELECT new_value FROM witness_events
                 WHERE witness = ?4 AND field = ?6 AND (block < ?1 OR (block = ?1 AND pos < ?2))
                 ORDER BY block DESC, pos DESC LIMIT 1) AS prev ON 1 = 1
-     WHERE prev.new_value IS NULL OR prev.new_value <> ?7`,
+     WHERE prev.new_value IS NULL OR prev.new_value <> ?7 OR EXISTS (SELECT 1 FROM rollup_state WHERE job = 'replay_to')`,
     op.block, op.pos, op.ts, witness, op.type, field, String(value),
   );
   // witness_state keeps the base58 key from witness_update only; set_properties gives raw hex.
@@ -912,6 +969,15 @@ function handleCustomJson(s: StmtList, op: OpCtx, cfg: TowerConfig, acc: RangeAc
         if (!follower || (actor && follower !== actor)) return;
         const followings: string[] = Array.isArray(body.following) ? body.following : [body.following];
         const what = Array.isArray(body.what) ? body.what : [];
+        // Only follow ("blog"), mute ("ignore") and reset ([]). Hivemind's list operations (blacklist, follow_muted,
+        // reset_* ...) are separate lists that do not change who follows whom.
+        if (what.length && what[0] !== "blog" && what[0] !== "ignore") return;
+        followings.filter((x) => typeof x === "string").slice(0, 100).forEach((following, fi) => {
+          s.add(
+            `INSERT OR IGNORE INTO follow_events (block, pos, idx, ts, follower, following, what) VALUES (?,?,?,?,?,?,?)`,
+            op.block, op.pos, idx * 1000 + fi, op.ts, follower, following, what.length ? String(what[0]).slice(0, 16) : "",
+          );
+        });
         for (const following of followings.filter((x) => typeof x === "string").slice(0, 100)) {
           if (what.length === 0) {
             s.add(`DELETE FROM follows WHERE follower = ? AND following = ?`, follower, following);
@@ -1026,6 +1092,7 @@ async function handleComment(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b:
     bytes, sha, invalid ? 1 : 0, deleted, opSeq,
   );
 
+  if (kind === "reply") milestone(acc, v.author, "first_comment_ts", op.ts);
   if (isRoot && (kind === "artwork" || kind === "blog")) {
     milestone(acc, v.author, "first_post_ts", op.ts);
     if (kind === "artwork") milestone(acc, v.author, "first_artwork_ts", op.ts);

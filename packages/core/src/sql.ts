@@ -58,7 +58,7 @@ export async function run(db: D1Database, sql: string, ...params: unknown[]): Pr
 
 // Append-only tables that nothing reads within the same batch: their single-row inserts can be
 // merged into multi-row statements and moved to the end of the batch without changing the result.
-const MERGEABLE = /^INSERT (?:OR IGNORE )?INTO (op_log|rewards|transfers|stake_events|market_events|authority_events|feeds|witness_missed|community_ops|invariant_events|blocks) \(([^)]*)\) VALUES \((\?(?:,\s*\?)*)\)(\s+ON CONFLICT[\s\S]*)?$/;
+const MERGEABLE = /^INSERT (?:OR IGNORE )?INTO (op_log|rewards|transfers|stake_events|market_events|authority_events|feeds|witness_missed|community_ops|invariant_events|blocks|follow_events|ledger_events) \(([^)]*)\) VALUES \((\?(?:,\s*\?)*)\)(\s+ON CONFLICT[\s\S]*)?$/;
 
 /**
  * Merge single-row inserts into append-only tables into multi-row statements (D1 allows 100 bound

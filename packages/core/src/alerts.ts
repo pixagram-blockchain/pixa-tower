@@ -174,6 +174,7 @@ const INVARIANT_TITLES: Record<string, string> = {
   hardfork: "Hardfork applied",
   system_warning: "Chain system warning",
   witness_shutdown: "A witness was shut down",
+  replay_stalled: "The re-read of older blocks keeps failing (live ingestion is not affected)",
 };
 
 /** Turn new invariant events into alerts. They stay open until someone closes them. */

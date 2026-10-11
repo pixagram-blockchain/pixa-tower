@@ -5,10 +5,11 @@ import { amountOf, parseAmount, parsePrice, pick, pixaPerPxs } from "./assets";
 import { PORTAL_RE, type TowerConfig } from "./config";
 import { captureCost, isNullKey, sharedKeys, type WitnessInfo } from "./governance";
 import { median } from "./formulas";
+import { balanceLevelStmts, balancesChanged, type BalanceRow } from "./history";
 import { gaugeStmts } from "./rollup";
 import type { ChainClient } from "./rpc";
 import { all, compact, first, type Stmt } from "./sql";
-import { chainTime, DAY, HOUR } from "./time";
+import { bucketStart, chainTime, DAY, HOUR } from "./time";
 
 type Obj = Record<string, any>;
 
@@ -37,6 +38,15 @@ const toVests = (raw: unknown) => amountOf(raw, "VESTS");
 // Snapshot writes touch distinct rows, so their single-row upserts can be merged (fewer D1 statements).
 const SNAPSHOT_TABLES = ["accounts", "balances", "posting_grants", "witness_snapshots", "metric_rollup", "proposals", "communities", "chain_snapshots"];
 
+const BALANCE_COLS = `pixa, pxs, savings_pixa, savings_pxs, vests, delegated_out, received, withdraw_rate, to_withdraw, withdrawn,
+  next_withdrawal_ts, reward_pixa, reward_pxs, reward_vests, hist_hour`;
+
+/** Sum of proxied_vsf_votes: stake that other accounts proxy to this one, at every proxy level. */
+function proxiedVests(a: Obj): number {
+  const list = Array.isArray(a.proxied_vsf_votes) ? a.proxied_vsf_votes : [];
+  return list.reduce((t: number, x: unknown) => t + (Number(x) || 0), 0);
+}
+
 async function batch(db: D1Database, all: Stmt[], size = 400) {
   const stmts = compact(all, 99, SNAPSHOT_TABLES);
   for (let i = 0; i < stmts.length; i += size) {
@@ -44,14 +54,39 @@ async function batch(db: D1Database, all: Stmt[], size = 400) {
   }
 }
 
-/** Page through every account (1,000 per call) and refresh balances, recovery and posting grants. */
-export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: TowerConfig, now: number): Promise<number> {
+/**
+ * Refresh balances, recovery and posting grants: every account (pages of 1,000), or only `names`.
+ * Accounts whose balances changed get their new levels recorded in the current hour of account_history.
+ */
+export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: TowerConfig, now: number, names?: string[]): Promise<number> {
   let start = "";
   let total = 0;
+  const hour = bucketStart(now, "hour");
   for (let guard = 0; guard < 10_000; guard++) {
-    const r = await client.call<{ accounts: Obj[] }>("database_api.list_accounts", { start, limit: 1000, order: "by_name" });
-    const page = (r.accounts ?? []).filter((a) => a.name !== start || start === "");
+    let page: Obj[];
+    let more: boolean;
+    if (names) {
+      const chunk = names.slice(guard * 1000, guard * 1000 + 1000);
+      if (chunk.length === 0) break;
+      const r = await client.call<{ accounts: Obj[] }>("database_api.find_accounts", { accounts: chunk });
+      page = r.accounts ?? [];
+      more = names.length > (guard + 1) * 1000;
+    } else {
+      const r = await client.call<{ accounts: Obj[] }>("database_api.list_accounts", { start, limit: 1000, order: "by_name" });
+      page = (r.accounts ?? []).filter((a) => a.name !== start || start === "");
+      more = (r.accounts ?? []).length >= 1000;
+      if (page.length) start = r.accounts[r.accounts.length - 1].name;
+    }
     if (page.length === 0) break;
+    const prev = new Map<string, BalanceRow & { hist_hour: number | null }>();
+    for (let i = 0; i < page.length; i += 90) {
+      const list = page.slice(i, i + 90).map((a) => a.name as string);
+      const rows = await all<BalanceRow & { account: string; hist_hour: number | null }>(
+        db, `SELECT account, ${BALANCE_COLS} FROM balances WHERE account IN (${list.map(() => "?").join(",")})`, ...list,
+      );
+      for (const r of rows) prev.set(r.account, r);
+    }
+    const changes: { account: string; prev: BalanceRow | undefined; next: BalanceRow }[] = [];
     const stmts: Stmt[] = [];
     for (const a of page) {
       const name: string = a.name;
@@ -62,27 +97,37 @@ export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: 
                 recovery_account = excluded.recovery_account, is_system = excluded.is_system, is_portal = excluded.is_portal`,
         params: [name, created && created > 0 ? created : null, a.recovery_account ?? null, cfg.systemAccounts.has(name) ? 1 : 0, PORTAL_RE.test(name) ? 1 : 0],
       });
-      const next = a.next_vesting_withdrawal ? chainTime(a.next_vesting_withdrawal) : null;
+      const nextTs = a.next_vesting_withdrawal ? chainTime(a.next_vesting_withdrawal) : null;
+      const bal: BalanceRow = {
+        pixa: toPixa(a.balance), pxs: toPxs(pick(a, ["pxs_balance", "hbd_balance"])), savings_pixa: toPixa(a.savings_balance),
+        savings_pxs: toPxs(pick(a, ["savings_pxs_balance", "savings_hbd_balance"])), vests: toVests(a.vesting_shares),
+        delegated_out: toVests(a.delegated_vesting_shares), received: toVests(a.received_vesting_shares),
+        withdraw_rate: toVests(a.vesting_withdraw_rate), next_withdrawal_ts: nextTs && nextTs > 0 ? nextTs : null,
+        to_withdraw: Number(a.to_withdraw ?? 0), withdrawn: Number(a.withdrawn ?? 0),
+        reward_pixa: toPixa(pick(a, ["reward_pixa_balance", "reward_hive_balance"])), reward_pxs: toPxs(pick(a, ["reward_pxs_balance", "reward_hbd_balance"])),
+        reward_vests: toVests(a.reward_vesting_balance),
+      };
+      const before = prev.get(name);
+      const record = !before || before.hist_hour === null || balancesChanged(before, bal);
+      if (record) changes.push({ account: name, prev: before, next: bal });
       stmts.push({
         sql: `INSERT INTO balances (account, pixa, pxs, savings_pixa, savings_pxs, vests, delegated_out, received, withdraw_rate,
                 next_withdrawal_ts, to_withdraw, withdrawn, reward_pixa, reward_pxs, reward_vests, proxy, witnesses_voted_for,
-                recovery_account, last_post_ts, last_vote_ts, updated_ts)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                recovery_account, last_post_ts, last_vote_ts, updated_ts, proxied_vests, hist_hour)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
               ON CONFLICT(account) DO UPDATE SET pixa=excluded.pixa, pxs=excluded.pxs, savings_pixa=excluded.savings_pixa,
                 savings_pxs=excluded.savings_pxs, vests=excluded.vests, delegated_out=excluded.delegated_out, received=excluded.received,
                 withdraw_rate=excluded.withdraw_rate, next_withdrawal_ts=excluded.next_withdrawal_ts, to_withdraw=excluded.to_withdraw,
                 withdrawn=excluded.withdrawn, reward_pixa=excluded.reward_pixa, reward_pxs=excluded.reward_pxs,
                 reward_vests=excluded.reward_vests, proxy=excluded.proxy, witnesses_voted_for=excluded.witnesses_voted_for,
                 recovery_account=excluded.recovery_account, last_post_ts=excluded.last_post_ts, last_vote_ts=excluded.last_vote_ts,
-                updated_ts=excluded.updated_ts`,
+                updated_ts=excluded.updated_ts, proxied_vests=excluded.proxied_vests, hist_hour=excluded.hist_hour`,
         params: [
-          name, toPixa(a.balance), toPxs(pick(a, ["pxs_balance", "hbd_balance"])), toPixa(a.savings_balance),
-          toPxs(pick(a, ["savings_pxs_balance", "savings_hbd_balance"])), toVests(a.vesting_shares), toVests(a.delegated_vesting_shares),
-          toVests(a.received_vesting_shares), toVests(a.vesting_withdraw_rate), next && next > 0 ? next : null,
-          Number(a.to_withdraw ?? 0), Number(a.withdrawn ?? 0),
-          toPixa(pick(a, ["reward_pixa_balance", "reward_hive_balance"])), toPxs(pick(a, ["reward_pxs_balance", "reward_hbd_balance"])),
-          toVests(a.reward_vesting_balance), a.proxy || null, Number(a.witnesses_voted_for ?? 0), a.recovery_account ?? null,
+          name, bal.pixa, bal.pxs, bal.savings_pixa, bal.savings_pxs, bal.vests, bal.delegated_out, bal.received, bal.withdraw_rate,
+          bal.next_withdrawal_ts, bal.to_withdraw, bal.withdrawn, bal.reward_pixa, bal.reward_pxs, bal.reward_vests,
+          a.proxy || null, Number(a.witnesses_voted_for ?? 0), a.recovery_account ?? null,
           a.last_post ? chainTime(a.last_post) : null, a.last_vote_time ? chainTime(a.last_vote_time) : null, now,
+          proxiedVests(a), record ? hour : before?.hist_hour ?? null,
         ],
       });
       stmts.push({ sql: `DELETE FROM posting_grants WHERE account = ?`, params: [name] });
@@ -90,12 +135,27 @@ export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: 
         stmts.push({ sql: `INSERT OR IGNORE INTO posting_grants (account, grantee, updated_ts) VALUES (?,?,?)`, params: [name, grantee, now] });
       }
     }
+    stmts.push(...(await balanceLevelStmts(db, hour, changes)));
     await batch(db, stmts);
     total += page.length;
-    if ((r.accounts ?? []).length < 1000) break;
-    start = r.accounts[r.accounts.length - 1].name;
+    if (!more) break;
   }
   return total;
+}
+
+/** Accounts touched by an operation since `since` (chain time): refreshed between full refreshes. */
+async function touchedAccounts(db: D1Database, since: number, limit = 5000): Promise<string[]> {
+  const rows = await all<{ a: string }>(
+    db,
+    `SELECT account AS a FROM op_log WHERE ts > ?1
+     UNION SELECT receiver FROM transfers WHERE ts > ?1
+     UNION SELECT account FROM rewards WHERE ts > ?1
+     UNION SELECT counterparty FROM stake_events WHERE ts > ?1 AND counterparty IS NOT NULL
+     UNION SELECT account FROM ledger_events WHERE ts > ?1
+     LIMIT ${limit}`,
+    since,
+  );
+  return rows.map((r) => r.a).filter((a) => typeof a === "string" && a.length > 0);
 }
 
 async function listWitnesses(client: ChainClient): Promise<Obj[]> {
@@ -118,9 +178,15 @@ async function listProposals(client: ChainClient): Promise<Obj[]> {
   return r.proposals ?? [];
 }
 
+/** A witness's PXS interest-rate vote in basis points, or null when its props do not carry one. */
+function witnessRate(w: Obj): number | null {
+  const v = pick(w.props ?? {}, ["pxs_interest_rate", "hbd_interest_rate", "sbd_interest_rate"]);
+  return v === undefined || v === null ? null : Number(v);
+}
+
 export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerConfig, opts: SnapshotOptions): Promise<Overview> {
   const now = opts.now ?? Math.floor(Date.now() / 1000);
-  const [dgp, median_price, fund, schedule, witnesses, proposals, accountCount, dpf] = await Promise.all([
+  const [dgp, median_price, fund, schedule, witnesses, proposals, accountCount, dpf, ticker] = await Promise.all([
     client.getDynamicGlobalProperties() as Promise<Obj>,
     client.call<Obj>("condenser_api.get_current_median_history_price", []),
     client.call<Obj>("condenser_api.get_reward_fund", ["post"]),
@@ -129,11 +195,16 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
     listProposals(client).catch(() => [] as Obj[]),
     client.call<number>("condenser_api.get_account_count", []),
     client.call<{ accounts: Obj[] }>("database_api.find_accounts", { accounts: [cfg.dpfAccount] }).then((r) => r.accounts?.[0] ?? null),
+    client.call<Obj>("condenser_api.get_ticker", []).catch(() => null),
   ]);
 
-  if (opts.refreshBalances) await refreshAccounts(db, client, cfg, now);
-
   const cursor = await first<{ block: number; block_ts: number }>(db, `SELECT block, block_ts FROM cursor WHERE name = 'scanner'`);
+  if (opts.refreshBalances) await refreshAccounts(db, client, cfg, now);
+  else if (cursor?.block_ts) {
+    // Between full refreshes, refresh the accounts that operations touched in the last 10 minutes.
+    const touched = await touchedAccounts(db, cursor.block_ts - 600);
+    if (touched.length) await refreshAccounts(db, client, cfg, now, touched);
+  }
   const lib = Number(dgp.last_irreversible_block_num);
   const head = Number(dgp.head_block_number);
   const ingested = cursor?.block ?? 0;
@@ -152,6 +223,16 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
   const vestsRatio = vestingShares ? (vestingFund / 1e3) / (vestingShares / 1e6) : 1;
   const debtRatio = virtualSupply ? ((pxsSupply / 1e3) * feed) / (virtualSupply / 1e3) : null;
   const dpfPxs = dpf ? toPxs(pick(dpf, ["pxs_balance", "hbd_balance"])) + toPxs(pick(dpf, ["savings_pxs_balance", "savings_hbd_balance"])) : 0;
+  // The ticker quotes PXS per PIXA; the Tower uses PIXA per PXS. Zero means no trade or no order.
+  const inv = (x: unknown) => (Number(x) > 0 ? 1 / Number(x) : null);
+  const marketLast = inv(ticker?.latest);
+  const marketBid = inv(ticker?.lowest_ask); // the lowest ask in PXS per PIXA is the best bid in PIXA per PXS
+  const marketAsk = inv(ticker?.highest_bid);
+  const interestRate = Number(pick(dgp, ["pxs_interest_rate", "hbd_interest_rate"]) ?? schedule.median_props?.pxs_interest_rate ?? 0);
+  const pctOf = (keys: string[]) => {
+    const v = pick(dgp, keys);
+    return v === undefined || v === null ? null : Number(v);
+  };
   const dpfPixa = dpf ? toPixa(dpf.balance) + toPixa(dpf.savings_balance) : 0;
 
   const liquid = await first<{ pixa: number; pxs: number; n: number; rp: number; rx: number; rv: number; unclaimed: number }>(
@@ -237,14 +318,17 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
     sql: `INSERT OR REPLACE INTO chain_snapshots (ts, block, head_block, lib, current_supply, virtual_supply, pxs_supply, dpf_pxs, dpf_pixa,
             vesting_fund_pixa, vesting_shares, reward_fund_pixa, recent_claims, pending_rewarded_vesting_pixa, feed_base, feed_quote,
             pxs_print_rate, pxs_stop_percent, creation_fee, max_block_size, liquid_pixa, liquid_pxs, liquid_pixa_supply_method,
-            account_count, witness_count, scheduled_witnesses, max_voted_witnesses, hf_required_witnesses, majority_version)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            account_count, witness_count, scheduled_witnesses, max_voted_witnesses, hf_required_witnesses, majority_version,
+            pxs_interest_rate, content_reward_percent, vesting_reward_percent, proposal_fund_percent, market_bid, market_ask, market_last)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     params: [
       now, ingested, head, lib, currentSupply, virtualSupply, pxsSupply, dpfPxs, dpfPixa, vestingFund, vestingShares, rewardPool,
       String(fund.recent_claims ?? ""), pendingVestingPixa, price?.base.amount ?? null, price?.quote.amount ?? null,
       Number(pick(dgp, ["pxs_print_rate", "hbd_print_rate"]) ?? 0), Number(pick(dgp, ["pxs_stop_percent", "hbd_stop_percent"]) ?? 2000),
       toPixa(schedule.median_props?.account_creation_fee), Number(dgp.maximum_block_size ?? 0), liquidPixa, liquidPxs, supplyMethod,
       accountCount, ranked.length, Number(schedule.num_scheduled_witnesses ?? 0), maxVoted, hfRequired, majorityVersion,
+      interestRate, pctOf(["content_reward_percent"]), pctOf(["vesting_reward_percent"]), pctOf(["proposal_fund_percent", "sps_fund_percent", "dpf_fund_percent"]),
+      marketBid, marketAsk, marketLast,
     ],
   });
   for (const w of witnesses) {
@@ -252,14 +336,15 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
     const elected = electedSet.has(w.owner);
     stmts.push({
       sql: `INSERT OR REPLACE INTO witness_snapshots (ts, witness, rank, votes, total_missed, last_confirmed_block, last_feed_ts, feed_base,
-              feed_quote, running_version, hf_version_vote, signing_key, url, creation_fee, max_block_size)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+              feed_quote, running_version, hf_version_vote, signing_key, url, creation_fee, max_block_size, interest_rate)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       params: [
         now, w.owner, elected ? rankOf.get(w.owner) ?? null : null, String(w.votes), Number(w.total_missed ?? 0),
         Number(w.last_confirmed_block_num ?? 0),
         chainTime(pick<string>(w, ["last_pxs_exchange_update", "last_hbd_exchange_update"]) ?? "1970-01-01T00:00:00"),
         p?.base.amount ?? null, p?.quote.amount ?? null, w.running_version ?? null, w.hardfork_version_vote ?? null,
         w.signing_key ?? null, String(w.url ?? "").slice(0, 256), toPixa(w.props?.account_creation_fee), Number(w.props?.maximum_block_size ?? 0),
+        witnessRate(w),
       ],
     });
   }
@@ -345,6 +430,70 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
   g("dpf_return_margin", active
     .filter((p) => Number(p.id ?? p.proposal_id) !== 2)
     .map((p) => ({ dim: String(p.id ?? p.proposal_id), value: returnVotes ? Number(p.total_votes) / returnVotes - 1 : null, extra: { subject: String(p.subject ?? "").slice(0, 120), receiver: p.receiver } })));
+
+  // ---- finance and witness-report gauges
+  const F = Number.isFinite(feed) ? feed : 0;
+  const R = vestsRatio;
+  const groups = await all<{ grp: string; pixa: number; pxs: number; spixa: number; spxs: number; vests: number; upixa: number; upxs: number; uvests: number; n: number }>(
+    db,
+    `SELECT grp, SUM(COALESCE(pixa,0)) AS pixa, SUM(COALESCE(pxs,0)) AS pxs, SUM(COALESCE(savings_pixa,0)) AS spixa, SUM(COALESCE(savings_pxs,0)) AS spxs,
+            SUM(COALESCE(vests,0)) AS vests, SUM(COALESCE(reward_pixa,0)) AS upixa, SUM(COALESCE(reward_pxs,0)) AS upxs, SUM(COALESCE(reward_vests,0)) AS uvests, COUNT(*) AS n
+     FROM (SELECT b.*, CASE WHEN b.account = ?1 THEN 'dpf' WHEN b.account IN (SELECT value FROM json_each(?2)) THEN 'exchange'
+                            WHEN COALESCE(a.is_system, 0) = 1 THEN 'system' ELSE 'user' END AS grp
+           FROM balances b LEFT JOIN accounts a ON a.name = b.account)
+     GROUP BY grp`,
+    cfg.dpfAccount, JSON.stringify([...cfg.exchangeAccounts]),
+  );
+  const grp = (k: string) => groups.find((x) => x.grp === k);
+  const whole = (x: ReturnType<typeof grp>) =>
+    x ? (x.pixa + x.spixa + x.upixa) / 1e3 + ((x.pxs + x.spxs + x.upxs) / 1e3) * F + ((x.vests + x.uvests) / 1e6) * R : 0;
+  const user = grp("user");
+  if (user && F) {
+    const virtual = virtualSupply / 1e3;
+    const parts: Record<string, number> = {
+      liquid: user.pixa / 1e3 + (user.pxs / 1e3) * F,
+      savings: user.spixa / 1e3 + (user.spxs / 1e3) * F,
+      staked: (user.vests / 1e6) * R,
+      unclaimed: user.upixa / 1e3 + (user.upxs / 1e3) * F + (user.uvests / 1e6) * R,
+      dpf: whole(grp("dpf")),
+      exchanges: whole(grp("exchange")),
+      system: whole(grp("system")),
+    };
+    parts.other = virtual - Object.values(parts).reduce((t, x) => t + x, 0);
+    g("supply_split", Object.entries(parts).map(([dim, value]) => ({ dim, value, extra: { share: virtual ? value / virtual : null } })));
+  }
+  g("pxs_supply", [{ value: units(pxsSupply) }, { dim: "outside_dpf", value: units(pxsSupply - dpfPxs) }]);
+  const savings = await first<{ pxs: number; holders: number }>(
+    db, `SELECT COALESCE(SUM(savings_pxs), 0) AS pxs, COALESCE(SUM(CASE WHEN savings_pxs > 0 THEN 1 ELSE 0 END), 0) AS holders FROM balances WHERE account <> ?`, cfg.dpfAccount,
+  );
+  g("pxs_savings", [{ value: units(savings?.pxs ?? 0) }, { dim: "holders", value: savings?.holders ?? 0 }]);
+  const deleg = await first<{ vests: number; n: number }>(db, `SELECT COALESCE(SUM(vests), 0) AS vests, COUNT(*) AS n FROM delegations`);
+  g("delegated_total", [{ value: ((deleg?.vests ?? 0) / 1e6) * R, extra: { delegations: deleg?.n ?? 0 } }]);
+  const ex = grp("exchange");
+  if (cfg.exchangeAccounts.size) {
+    g("exchange_holdings", [{ dim: "pixa", value: ex ? (ex.pixa + ex.spixa) / 1e3 : 0 }, { dim: "pxs", value: ex ? (ex.pxs + ex.spxs) / 1e3 : 0 }]);
+  }
+  const keyed = witnesses.filter((w) => !isNullKey(w.signing_key));
+  g("witness_interest_rate", [
+    { value: interestRate / 100 },
+    ...keyed.map((w) => ({ dim: String(w.owner), value: witnessRate(w) === null ? null : witnessRate(w)! / 100 })),
+  ]);
+  const ages = electedInfos.map((w) => (w.last_pxs_exchange_update ? (now - w.last_pxs_exchange_update) / 60 : Infinity));
+  const band = (lo: number, hi: number) => ages.filter((a) => a >= lo && a < hi).length;
+  g("feed_freshness", [
+    { dim: "<15m", value: band(-Infinity, 15) }, { dim: "15-30m", value: band(15, 30) }, { dim: "30-60m", value: band(30, 60) },
+    { dim: "1-24h", value: band(60, 1440) }, { dim: ">24h", value: band(1440, Infinity) },
+  ]);
+  const versions = new Map<string, number>();
+  const hfVotes = new Map<string, number>();
+  for (const w of keyed) {
+    versions.set(String(w.running_version ?? "unknown"), (versions.get(String(w.running_version ?? "unknown")) ?? 0) + 1);
+    hfVotes.set(String(w.hardfork_version_vote ?? "unknown"), (hfVotes.get(String(w.hardfork_version_vote ?? "unknown")) ?? 0) + 1);
+  }
+  g("witness_versions", [...versions].map(([dim, value]) => ({ dim, value, extra: { hf_votes: Object.fromEntries(hfVotes) } })));
+  g("market_price", [{ value: marketLast, extra: { bid: marketBid, ask: marketAsk } }]);
+  const mid = marketBid && marketAsk ? (marketBid + marketAsk) / 2 : null;
+  g("market_spread", [{ value: mid && marketBid && marketAsk ? (marketAsk - marketBid) / mid : null, extra: { bid: marketBid, ask: marketAsk } }]);
 
   // Community titles and subscriber counts come from Hivemind (best effort: not consensus data).
   try {

@@ -5,11 +5,11 @@ import { writeFileSync } from "node:fs";
 const { METRICS } = await import("../packages/core/src/metrics.ts");
 
 const sections = {
-  accounts: "Accounts and activity", content: "Content", votes: "Votes and controversy", rewards: "Rewards",
+  accounts: "Accounts and activity", content: "Content", artwork: "Artwork", votes: "Votes and controversy", rewards: "Rewards",
   economy: "Economy and supply", governance: "Governance", portals: "Portals", chain: "Chain health", social: "Social graph", security: "Security",
 };
 const kinds = {
-  counter: "counted per hour; day, week and month are sums",
+  counter: "counted per hour; day, week and month are sums of hours, a year the sum of its months",
   range: "computed over each period directly (distinct counts, ratios, peaks)",
   daily: "computed once per closed day (cohort metrics per week)",
   gauge: "snapshot every 5 minutes; each period keeps its last value",

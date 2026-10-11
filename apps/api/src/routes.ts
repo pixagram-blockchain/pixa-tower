@@ -2,10 +2,12 @@
 // lookup with a LIMIT: D1 runs one query at a time, so the API must never stall ingestion.
 
 import {
-  all, bucketStart, DAY, first, gini, METRICS, METRIC_BY_ID, nakamoto, parseTimeArg, PXP_BUCKETS, pxpBucket, run, series, type Grain,
+  all, bucketEnd, bucketStart, buildReport, DAY, first, gini, HOUR, isoDate, levelsBefore, loadConfig, mergeHist, METRICS, METRIC_BY_ID, nakamoto,
+  parseTimeArg, PXP_BUCKETS, pxpBucket, readHistory, REPORT_KINDS, REPORT_PERIODS, run, series,
+  type Grain, type HistData, type Report, type ReportKind, type ReportPeriod,
 } from "@tower/core";
 import { verifyAdmin } from "./access";
-import { bad, enumArg, HttpError, intArg, json, notFound, readJson, Router, type Meta, type RouteCtx } from "./http";
+import { bad, enumArg, HttpError, intArg, json, notFound, readJson, Router, text, type Meta, type RouteCtx } from "./http";
 
 export interface ApiEnv {
   DB: D1Database;
@@ -16,6 +18,8 @@ export interface ApiEnv {
     scannerResume(): Promise<unknown>;
     scannerRewind(block: number): Promise<unknown>;
     runNow(job: "snapshot" | "hourly" | "daily"): Promise<unknown>;
+    liveReport(kind: ReportKind, period: ReportPeriod, start: number): Promise<{ json: Report; md: string }>;
+    rebuildReport(kind: ReportKind | null, period: ReportPeriod, start: number): Promise<unknown>;
   };
   JOBS?: Queue<unknown>;
   RATE_LIMITER?: { limit(opts: { key: string }): Promise<{ success: boolean }> };
@@ -27,7 +31,7 @@ export interface ApiEnv {
 }
 
 type Ctx = RouteCtx<ApiEnv>;
-const GRAINS = ["hour", "day", "week", "month"] as const;
+const GRAINS = ["hour", "day", "week", "month", "year"] as const;
 const now = () => Math.floor(Date.now() / 1000);
 
 // ------------------------------------------------------------------ meta
@@ -54,7 +58,9 @@ function timeRange(url: URL, grain: Grain | "snap", defaultSpan: number): { from
   return { from, to };
 }
 
-const DEFAULT_SPAN: Record<Grain, number> = { hour: 7 * DAY, day: 90 * DAY, week: 365 * DAY, month: 5 * 365 * DAY };
+const DEFAULT_SPAN: Record<Grain, number> = { hour: 7 * DAY, day: 90 * DAY, week: 365 * DAY, month: 5 * 365 * DAY, year: 20 * 365 * DAY };
+/** Per-account history keeps hours 48 h, days 62 days and weeks 2 years: the default span of each grain. */
+const HISTORY_SPAN: Record<Grain, number> = { hour: 48 * HOUR, day: 62 * DAY, week: 104 * 7 * DAY, month: 5 * 365 * DAY, year: 20 * 365 * DAY };
 
 function parseExtra(s: string | null): unknown {
   if (!s) return null;
@@ -127,7 +133,9 @@ export function buildRouter(): Router<ApiEnv> {
       data: {
         cursor: m.as_of_block, cursor_time: m.as_of_time, lib: snap?.lib ?? null, head_block: snap?.head_block ?? null,
         ingest_lag_blocks: m.ingest_lag_blocks, last_snapshot: snap ? new Date(snap.ts * 1000).toISOString() : null,
-        rollups: Object.fromEntries(rollups.map((x) => [x.job, { last_bucket: new Date(x.last_bucket * 1000).toISOString(), updated_at: x.updated_at }])),
+        rollups: Object.fromEntries(rollups.filter((x) => !x.job.startsWith("replay_") && x.job !== "parsed_to")
+          .map((x) => [x.job, { last_bucket: new Date(x.last_bucket * 1000).toISOString(), updated_at: x.updated_at }])),
+        replay: replayOf(rollups),
         scanner: redactScanner(scanner),
       },
       meta: m,
@@ -155,7 +163,10 @@ export function buildRouter(): Router<ApiEnv> {
 
   r.add("GET", "/v1/metrics/{id}", 60, {
     summary: "A metric's series",
-    query: { grain: "hour | day | week | month (default: the metric's first grain)", from: "ISO date or Unix seconds", to: "ISO date or Unix seconds", dim: "a dimension, '' for the total, '*' for all" },
+    query: {
+      grain: "hour | day | week | month | year (default: the metric's first grain)", from: "ISO date or Unix seconds", to: "ISO date or Unix seconds",
+      dim: "a dimension, '' for the total, '*' for all", cumulative: "true: counters as a running total since the first block",
+    },
   }, async ({ request, env, url, params }) => {
     const def = METRIC_BY_ID.get(params.id);
     if (!def) throw notFound(`unknown metric ${params.id}; see /v1/metrics`);
@@ -163,18 +174,47 @@ export function buildRouter(): Router<ApiEnv> {
     if (!def.grains.includes(grain)) throw bad("bad_grain", `${def.id} is available at: ${def.grains.join(", ")}`);
     const { from, to } = timeRange(url, grain, DEFAULT_SPAN[grain]);
     const dimArg = url.searchParams.get("dim");
-    const rows = await series(env.DB, def.id, grain, from, to, dimArg === "*" ? undefined : (dimArg ?? ""), 2000);
+    const dim = dimArg === "*" ? undefined : (dimArg ?? "");
+    const cumulative = url.searchParams.get("cumulative") === "true";
+    if (cumulative && def.kind !== "counter") throw bad("bad_param", "cumulative applies to counters only");
+    const rows = await series(env.DB, def.id, grain, from, to, dim, 2000);
+    let running: Map<string, number> | null = null;
+    if (cumulative) {
+      // The total before `from`: the grain's own earlier rows. Hour rows are kept 400 days, so for hours it is whole
+      // days from day rows (kept forever) plus the hours of the day that contains `from`.
+      const dimSql = dim === undefined ? "" : "AND dim = ?";
+      const dimArgs = dim === undefined ? [] : [dim];
+      const day = bucketStart(from, "day");
+      const parts: [string, unknown[]][] = grain === "hour"
+        ? [
+          [`SELECT dim, value AS v FROM metric_rollup WHERE metric = ? AND grain = 'day' AND bucket < ? ${dimSql}`, [def.id, day, ...dimArgs]],
+          [`SELECT dim, value AS v FROM metric_rollup WHERE metric = ? AND grain = 'hour' AND bucket >= ? AND bucket < ? ${dimSql}`, [def.id, day, from, ...dimArgs]],
+        ]
+        : [[`SELECT dim, value AS v FROM metric_rollup WHERE metric = ? AND grain = ? AND bucket < ? ${dimSql}`, [def.id, grain, from, ...dimArgs]]];
+      running = new Map();
+      for (const [sql, args] of parts) {
+        for (const r of await all<{ dim: string; v: number | null }>(env.DB, sql, ...args)) running.set(r.dim, (running.get(r.dim) ?? 0) + (r.v ?? 0));
+      }
+    }
     return json(request, {
       data: {
-        metric: def.id, title: def.title, unit: def.unit, grain, from: new Date(from * 1000).toISOString(), to: new Date(to * 1000).toISOString(),
-        points: rows.map((x) => ({ t: new Date(x.bucket * 1000).toISOString(), bucket: x.bucket, dim: x.dim, value: x.value, extra: parseExtra(x.extra) })),
+        metric: def.id, title: def.title, unit: def.unit, grain, cumulative, from: new Date(from * 1000).toISOString(), to: new Date(to * 1000).toISOString(),
+        points: rows.map((x) => {
+          let value = x.value;
+          if (running) {
+            const v = (running.get(x.dim) ?? 0) + (x.value ?? 0);
+            running.set(x.dim, v);
+            value = v;
+          }
+          return { t: new Date(x.bucket * 1000).toISOString(), bucket: x.bucket, dim: x.dim, value, extra: parseExtra(x.extra) };
+        }),
         truncated: rows.length >= 2000,
       },
       meta: await meta(env, { def_versions: { [def.id]: def.version } }),
     }, 60);
   });
 
-  r.add("GET", "/v1/metrics/{id}/latest", 60, { summary: "Last value per dimension", query: { grain: "hour | day | week | month" } }, async ({ request, env, url, params }) => {
+  r.add("GET", "/v1/metrics/{id}/latest", 60, { summary: "Last value per dimension", query: { grain: "hour | day | week | month | year" } }, async ({ request, env, url, params }) => {
     const def = METRIC_BY_ID.get(params.id);
     if (!def) throw notFound(`unknown metric ${params.id}`);
     const grain = enumArg(url, "grain", GRAINS, def.grains[0]);
@@ -282,15 +322,20 @@ export function buildRouter(): Router<ApiEnv> {
     }, 3600);
   });
 
-  r.add("GET", "/v1/feed", 300, { summary: "Median price feed history and each witness's published feed", query: { grain: "hour | day | week | month (default day)", from: "", to: "" } }, async ({ request, env, url }) => {
+  r.add("GET", "/v1/feed", 300, { summary: "Median price feed history and each witness's published feed", query: { grain: "hour | day | week | month | year (default day)", from: "", to: "" } }, async ({ request, env, url }) => {
     const grain = enumArg(url, "grain", GRAINS, "day");
     const { from, to } = timeRange(url, grain, DEFAULT_SPAN[grain]);
-    const size = { hour: 3600, day: 86400, week: 604800, month: 2592000 }[grain];
+    // Calendar buckets, as in the rollups: ISO weeks start Monday (1970-01-01 was a Thursday).
+    const bucketSql = {
+      hour: `(ts / 3600) * 3600`, day: `(ts / 86400) * 86400`, week: `(ts / 86400 - (ts / 86400 + 3) % 7) * 86400`,
+      month: `CAST(strftime('%s', strftime('%Y-%m-01', ts, 'unixepoch')) AS INTEGER)`,
+      year: `CAST(strftime('%s', strftime('%Y-01-01', ts, 'unixepoch')) AS INTEGER)`,
+    }[grain];
     const published = await all<{ bucket: number; witness: string; price: number; n: number }>(
       env.DB,
-      `SELECT (ts / ?1) * ?1 AS bucket, witness, AVG(quote * 1.0 / base) AS price, COUNT(*) AS n FROM feeds
-       WHERE ts >= ?2 AND ts < ?3 GROUP BY bucket, witness ORDER BY bucket LIMIT 5000`,
-      size, from, to,
+      `SELECT ${bucketSql} AS bucket, witness, AVG(quote * 1.0 / base) AS price, COUNT(*) AS n FROM feeds
+       WHERE ts >= ?1 AND ts < ?2 GROUP BY bucket, witness ORDER BY bucket LIMIT 5000`,
+      from, to,
     );
     const median = await series(env.DB, "feed_price", grain, from, to, "");
     return json(request, {
@@ -556,6 +601,140 @@ export function buildRouter(): Router<ApiEnv> {
     }, 60);
   });
 
+
+  // ------------------------------------------------------------------ per-account history
+
+  r.add("GET", "/v1/accounts/{name}/history", 300, {
+    summary: "An account's balances, Pixa Power, followers and activity per bucket, for wallet and profile charts",
+    query: {
+      grain: "hour | day | week | month | year (default day). Kept: hours 48 h, days 62 days, weeks 2 years, months and years always",
+      from: "ISO date or Unix seconds (default: the grain's retention)", to: "ISO date or Unix seconds (default: now)",
+    },
+  }, async ({ request, env, url, params }) => {
+    const grain = enumArg(url, "grain", GRAINS, "day");
+    const t = await ingestedTs(env);
+    // `to` is exclusive; a time inside a bucket includes that bucket. Default: up to and including the current bucket.
+    const toArg = parseTimeArg(url.searchParams.get("to"));
+    const toAt = toArg ?? t + 1;
+    const to = bucketStart(toAt, grain) === toAt ? toAt : bucketEnd(bucketStart(toAt, grain), grain);
+    const from = bucketStart(parseTimeArg(url.searchParams.get("from")) ?? to - HISTORY_SPAN[grain], grain);
+    if (from >= to) throw bad("bad_range", "from must be before to");
+    if ((to - from) / { hour: HOUR, day: DAY, week: 7 * DAY, month: 28 * DAY, year: 365 * DAY }[grain] > 3000) throw bad("bad_range", "at most 3,000 buckets");
+    if (!(await accountKnown(env, params.name))) throw notFound(`unknown account ${params.name}`);
+    const rows = new Map((await readHistory(env.DB, params.name, grain, from, to, t)).map((x) => [x.bucket, x]));
+    const carry = await levelsBefore(env.DB, params.name, from);
+    const px = await priceSeries(env, grain, from, to);
+    let lev: { ev: HistData; bal: HistData } = carry;
+    const points: unknown[] = [];
+    for (let b = from; b < to && b <= t; b = bucketEnd(b, grain)) {
+      const row = rows.get(b);
+      const ev = row?.ev ?? null;
+      const bal = { ...flat(lev.bal), ...(row?.bal ?? {}) };
+      const evLevels = { ...flat(lev.ev), ...pickLevels(ev) };
+      points.push(historyPoint(b, !!row, ev, bal, evLevels, px(b)));
+      lev = { ev: { ...lev.ev, ...closes(ev) }, bal: { ...lev.bal, ...closes(row?.bal ?? null) } };
+    }
+    return json(request, {
+      data: {
+        account: params.name, grain, from: new Date(from * 1000).toISOString(), to: new Date(to * 1000).toISOString(),
+        note: "Balances are recorded whenever the Tower sees them change (every 5 minutes on a small chain); a bucket without a row keeps the previous levels (observed: false). Amounts in PIXA, PXS and PXP (Pixa Power).",
+        points,
+      },
+      meta: await meta(env),
+    }, 300);
+  });
+
+  r.add("GET", "/v1/accounts/{name}/activity", 300, {
+    summary: "An account's activity over the last N days against the N days before: votes, content, transactions by type, rewards, transfers, followers",
+    query: { days: "1-31, default 30" },
+  }, async ({ request, env, url, params }) => {
+    const days = intArg(url, "days", 30, 1, 31);
+    const t = await ingestedTs(env);
+    const end = bucketStart(t, "day") + DAY; // today included
+    if (!(await accountKnown(env, params.name))) throw notFound(`unknown account ${params.name}`);
+    const cur = await readHistory(env.DB, params.name, "day", end - days * DAY, end, t);
+    const prev = await readHistory(env.DB, params.name, "day", end - 2 * days * DAY, end - days * DAY, t);
+    const px = await prices(env);
+    const sumOf = (rows: typeof cur) => activityOut(mergeHist(rows.map((x) => x.ev)), px);
+    const types = await all<{ type: string; n: number }>(
+      env.DB, `SELECT type, COUNT(*) AS n FROM op_log WHERE account = ? AND ts >= ? GROUP BY type ORDER BY n DESC`, params.name, end - days * DAY,
+    );
+    const latest = await levelsBefore(env.DB, params.name, end + DAY);
+    const fo = latest.ev.fo as number[] | undefined;
+    return json(request, {
+      data: {
+        account: params.name, days, from: new Date((end - days * DAY) * 1000).toISOString(), to: new Date(Math.min(end, t) * 1000).toISOString(),
+        current: sumOf(cur), previous: sumOf(prev),
+        operations_by_type: types.map((x) => ({ type: x.type, count: x.n })),
+        followers: fo ? fo[3] : null, following: (latest.ev.fw as number | undefined) ?? null,
+      },
+      meta: await meta(env),
+    }, 300);
+  });
+
+  // ------------------------------------------------------------------ reports
+
+  r.add("GET", "/v1/reports", 300, {
+    summary: "Stored reports: witnesses, finance and statistics for each closed day, week and month",
+    query: { kind: "witnesses | finance | statistics", period: "day | week | month", limit: "1-500, default 100" },
+  }, async ({ request, env, url }) => {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (url.searchParams.get("kind")) {
+      where.push("kind = ?");
+      args.push(enumArg(url, "kind", REPORT_KINDS, "witnesses"));
+    }
+    if (url.searchParams.get("period")) {
+      where.push("period = ?");
+      args.push(enumArg(url, "period", REPORT_PERIODS, "day"));
+    }
+    const limit = intArg(url, "limit", 100, 1, 500);
+    const rows = await all<{ kind: string; period: string; bucket: number; created_at: number }>(
+      env.DB, `SELECT kind, period, bucket, created_at FROM reports ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY bucket DESC, kind LIMIT ${limit}`, ...args,
+    );
+    return json(request, {
+      data: rows.map((x) => ({
+        kind: x.kind, period: x.period, date: isoDate(x.bucket), created: new Date(x.created_at * 1000).toISOString(),
+        json: `/v1/reports/${x.kind}?period=${x.period}&date=${isoDate(x.bucket)}`, markdown: `/v1/reports/${x.kind}?period=${x.period}&date=${isoDate(x.bucket)}&format=md`,
+      })),
+      meta: await meta(env),
+    }, 300);
+  });
+
+  r.add("GET", "/v1/reports/{kind}", 300, {
+    summary: "A witness, finance or statistics report for a day, ISO week or month, compared with the period before",
+    query: {
+      period: "day | week | month (default week)", date: "a date inside the period (default: the current, still open, period)",
+      format: "json | md (Markdown ready to post)",
+    },
+  }, async ({ request, env, url, params }) => {
+    if (!(REPORT_KINDS as string[]).includes(params.kind)) throw notFound(`unknown report ${params.kind}; one of ${REPORT_KINDS.join(", ")}`);
+    const kind = params.kind as ReportKind;
+    const period = enumArg(url, "period", REPORT_PERIODS, "week");
+    const t = await ingestedTs(env);
+    const at = parseTimeArg(url.searchParams.get("date")) ?? t;
+    const start = bucketStart(at, period);
+    if (start > t) throw bad("bad_date", "that period has not started on chain yet");
+    const format = enumArg(url, "format", ["json", "md"] as const, "json");
+    const stored = await first<{ json: string; md: string }>(env.DB, `SELECT json, md FROM reports WHERE kind = ? AND period = ? AND bucket = ?`, kind, period, start);
+    let report: { json: Report; md: string };
+    let maxAge = 3600;
+    if (stored) report = { json: JSON.parse(stored.json), md: stored.md };
+    else {
+      // Built on request, then kept in KV for 5 minutes: any date inside the period reuses it.
+      const key = `report:${kind}:${period}:${start}`;
+      const cached = await env.CACHE.get(key, "json").catch(() => null) as { json: Report; md: string } | null;
+      if (cached) report = cached;
+      else {
+        report = env.CORE ? await env.CORE.liveReport(kind, period, start) : await buildReport(env.DB, loadConfig({}), kind, period, start);
+        await env.CACHE.put(key, JSON.stringify(report), { expirationTtl: 300 }).catch(() => undefined);
+      }
+      maxAge = report.json.complete ? 3600 : 300;
+    }
+    if (format === "md") return text(request, report.md, maxAge);
+    return json(request, { data: { ...report.json, stored: !!stored }, meta: await meta(env) }, maxAge);
+  });
+
   // ------------------------------------------------------------------ admin
 
   const admin = async (ctx: Ctx) => {
@@ -633,13 +812,13 @@ export function buildRouter(): Router<ApiEnv> {
     return json(ctx.request, { data: { id: Number(ctx.params.id), state } }, 0);
   }, true);
 
-  r.add("POST", "/v1/admin/recompute", 0, { summary: "Queue a recompute of one metric, or all, over a time range", body: { metric: "optional", from: "ISO or Unix", to: "ISO or Unix" } }, async (ctx) => {
+  r.add("POST", "/v1/admin/recompute", 0, { summary: "Queue a recompute of one metric, or all, over a time range", body: { metric: "optional; account_history recomputes the per-account counters", from: "ISO or Unix", to: "ISO or Unix" } }, async (ctx) => {
     await admin(ctx);
     const b = await readJson<{ metric?: string; from?: string | number; to?: string | number }>(ctx.request);
     const from = parseTimeArg(b.from === undefined ? null : String(b.from));
     const to = parseTimeArg(b.to === undefined ? null : String(b.to)) ?? now();
     if (from === null || from >= to) throw bad("bad_range", "from (required) must be before to");
-    if (b.metric && !METRIC_BY_ID.has(b.metric)) throw bad("bad_metric", `unknown metric ${b.metric}`);
+    if (b.metric && b.metric !== "account_history" && !METRIC_BY_ID.has(b.metric)) throw bad("bad_metric", `unknown metric ${b.metric}`);
     if (!ctx.env.JOBS) throw new HttpError(501, "no_queue", "the JOBS queue is not bound");
     await ctx.env.JOBS.send({ type: "recompute", from, to, metric: b.metric });
     return json(ctx.request, { data: { queued: true, from, to, metric: b.metric ?? null } }, 0, 202);
@@ -654,6 +833,21 @@ export function buildRouter(): Router<ApiEnv> {
     if (!ctx.env.JOBS) throw new HttpError(501, "no_queue", "the JOBS queue is not bound");
     await ctx.env.JOBS.send({ type: "replay", from, to });
     return json(ctx.request, { data: { queued: true, from, to } }, 0, 202);
+  }, true);
+
+  r.add("POST", "/v1/admin/reports/rebuild", 0, {
+    summary: "Rebuild the stored reports of one closed period, e.g. after a replay fixed the data",
+    body: { kind: "witnesses | finance | statistics (default: all)", period: "day | week | month", date: "a date inside the period" },
+  }, async (ctx) => {
+    await admin(ctx);
+    const b = await readJson<{ kind?: string; period?: string; date?: string }>(ctx.request);
+    if (b.kind && !(REPORT_KINDS as string[]).includes(b.kind)) throw bad("bad_kind", `kind must be one of ${REPORT_KINDS.join(", ")}`);
+    if (!b.period || !(REPORT_PERIODS as string[]).includes(b.period)) throw bad("bad_period", `period must be one of ${REPORT_PERIODS.join(", ")}`);
+    const at = parseTimeArg(b.date ?? null);
+    if (at === null) throw bad("bad_date", "date is required");
+    if (!ctx.env.CORE) throw new HttpError(501, "no_core", "CORE service binding missing");
+    const period = b.period as ReportPeriod;
+    return json(ctx.request, { data: await ctx.env.CORE.rebuildReport((b.kind as ReportKind) ?? null, period, bucketStart(at, period)) }, 0);
   }, true);
 
   r.add("GET", "/v1/admin/scanner", 0, { summary: "Scanner state, including the last error" }, async (ctx) => {
@@ -678,14 +872,140 @@ export function buildRouter(): Router<ApiEnv> {
       }
       case "snapshot":
       case "hourly":
-      case "daily":
-        return json(ctx.request, { data: await core.runNow(ctx.params.action) }, 0);
+      case "daily": {
+        // Runs through the scanner, after any job already running (waited for up to a minute).
+        const r = (await core.runNow(ctx.params.action)) as { ok?: boolean; busy?: boolean; error?: string };
+        if (r?.busy) throw new HttpError(409, "busy", "another job is still running: try again in a minute");
+        if (r && r.ok === false) throw new HttpError(500, "job_failed", r.error ?? "the job failed");
+        return json(ctx.request, { data: r }, 0);
+      }
       default:
         throw notFound(`unknown action ${ctx.params.action}`);
     }
   }, true);
 
   return r;
+}
+
+
+// ------------------------------------------------------------------ account history helpers
+
+async function accountKnown(env: ApiEnv, name: string): Promise<boolean> {
+  const r = await first(env.DB, `SELECT 1 AS x FROM accounts WHERE name = ?1 UNION ALL SELECT 1 FROM account_history WHERE account = ?1 LIMIT 1`, name);
+  return !!r;
+}
+
+/** Feed and Pixa Power ratio for each bucket of a range (the latest known value carries forward). */
+async function priceSeries(env: ApiEnv, grain: Grain, from: number, to: number): Promise<(bucket: number) => { feed: number; ratio: number }> {
+  const now = await prices(env);
+  const read = async (metric: string) => {
+    const rows = await all<{ bucket: number; value: number | null }>(
+      env.DB, `SELECT bucket, value FROM metric_rollup WHERE metric = ? AND grain = ? AND dim = '' AND bucket < ? AND value IS NOT NULL ORDER BY bucket`,
+      metric, grain, to,
+    );
+    return rows;
+  };
+  const [feeds, ratios] = await Promise.all([read("feed_price"), read("vests_ratio")]);
+  const at = (rows: { bucket: number; value: number | null }[], b: number, fallback: number) => {
+    let v: number | null = null;
+    for (const r of rows) {
+      if (r.bucket > b) break;
+      v = r.value;
+    }
+    return v ?? rows[0]?.value ?? fallback;
+  };
+  void from;
+  return (b) => ({ feed: at(feeds, b, now.pixaPerPxs), ratio: at(ratios, b, now.vestsToPixa) });
+}
+
+const LEVELS = ["fo", "fw", "mu", "pixa", "pxs", "vests", "spixa", "spxs", "dout", "din", "wr", "wl", "wn", "upixa", "upxs", "uvests"];
+
+/** Closing levels as flat [c, c, c, c] tuples or values: a bucket without a row holds them all along. */
+function flat(h: HistData): HistData {
+  const out: HistData = {};
+  for (const [k, v] of Object.entries(h)) out[k] = Array.isArray(v) ? [v[3], v[3], v[3], v[3]] : v;
+  return out;
+}
+function pickLevels(h: HistData | null): HistData {
+  const out: HistData = {};
+  if (h) for (const k of LEVELS) if (k in h) out[k] = h[k];
+  return out;
+}
+function closes(h: HistData | null): HistData {
+  const out: HistData = {};
+  if (h) for (const k of LEVELS) if (k in h) out[k] = h[k];
+  return out;
+}
+
+const num = (h: HistData | null, k: string) => (h && typeof h[k] === "number" ? (h[k] as number) : 0);
+const arr = (h: HistData | null, k: string, n: number) => (h && Array.isArray(h[k]) ? (h[k] as number[]) : Array(n).fill(0));
+const r6 = (x: number) => Math.round(x * 1e6) / 1e6;
+
+function tupleOut(v: unknown, scale: (x: number) => number) {
+  if (!Array.isArray(v)) return null;
+  const [o, l, h, c] = v as number[];
+  return { open: r6(scale(o)), low: r6(scale(l)), high: r6(scale(h)), close: r6(scale(c)) };
+}
+
+function activityOut(ev: HistData | null, px: { vestsToPixa: number; pixaPerPxs: number } | { ratio: number; feed: number }) {
+  const ratio = "ratio" in px ? px.ratio : px.vestsToPixa;
+  const feed = "feed" in px ? px.feed : px.pixaPerPxs;
+  const ra = arr(ev, "ra", 3);
+  const rb = arr(ev, "rb", 3);
+  const ti = arr(ev, "ti", 3);
+  const to = arr(ev, "to", 3);
+  const pixaEq = (t: number[]) => t[0] / 1e3 + (t[1] / 1e3) * feed + (t[2] / 1e6) * ratio;
+  return {
+    activity: {
+      operations: num(ev, "ops"), votes_up: num(ev, "vu"), votes_down: num(ev, "vd"),
+      votes_received_up: num(ev, "ru"), votes_received_down: num(ev, "rd"),
+      artworks: num(ev, "art"), blog_posts: num(ev, "blog"), comments: num(ev, "com"),
+    },
+    rewards: {
+      author: { pixa: ra[0] / 1e3, pxs: ra[1] / 1e3, pxp: r6((ra[2] / 1e6) * ratio) },
+      curation_pxp: r6((num(ev, "rc") / 1e6) * ratio),
+      beneficiary: { pixa: rb[0] / 1e3, pxs: rb[1] / 1e3, pxp: r6((rb[2] / 1e6) * ratio) },
+      producer_pxp: r6((num(ev, "rp") / 1e6) * ratio),
+      total_pixa_eq: r6(pixaEq(ra) + pixaEq(rb) + ((num(ev, "rc") + num(ev, "rp")) / 1e6) * ratio),
+    },
+    transfers: {
+      in: { count: ti[0], pixa: ti[1] / 1e3, pxs: ti[2] / 1e3 },
+      out: { count: to[0], pixa: to[1] / 1e3, pxs: to[2] / 1e3 },
+    },
+    interest_pxs: num(ev, "int") / 1e3,
+    followers_gained: num(ev, "fg"), followers_lost: num(ev, "fl"),
+  };
+}
+
+function historyPoint(bucket: number, observed: boolean, ev: HistData | null, bal: HistData, evLevels: HistData, px: { feed: number; ratio: number }) {
+  const pxp = (x: number) => (x / 1e6) * px.ratio;
+  const close = (k: string) => {
+    const v = bal[k];
+    return Array.isArray(v) ? v[3] : typeof v === "number" ? v : 0;
+  };
+  const hasBalances = "pixa" in bal;
+  const value = (close("pixa") + close("spixa") + close("upixa")) / 1e3 + ((close("pxs") + close("spxs") + close("upxs")) / 1e3) * px.feed + pxp(close("vests") + close("uvests"));
+  const fo = evLevels.fo;
+  const a = activityOut(ev, px);
+  return {
+    t: new Date(bucket * 1000).toISOString(), bucket, observed,
+    balances: hasBalances ? {
+      pixa: tupleOut(bal.pixa, (x) => x / 1e3), pxs: tupleOut(bal.pxs, (x) => x / 1e3), pxp: tupleOut(bal.vests, pxp),
+      pixa_savings: close("spixa") / 1e3, pxs_savings: close("spxs") / 1e3,
+      delegated_out_pxp: r6(pxp(close("dout"))), delegated_in_pxp: r6(pxp(close("din"))),
+      effective_pxp: r6(pxp(close("vests") - close("dout") + close("din"))),
+      powerdown: close("wr") ? { rate_pxp: r6(pxp(close("wr"))), remaining_pxp: r6(pxp(close("wl"))), next: close("wn") ? new Date(close("wn") * 1000).toISOString() : null } : null,
+      unclaimed: { pixa: close("upixa") / 1e3, pxs: close("upxs") / 1e3, pxp: r6(pxp(close("uvests"))) },
+      value_pixa: r6(value), feed: px.feed,
+    } : null,
+    social: {
+      followers: Array.isArray(fo) ? tupleOut(fo, (x) => x) : null,
+      following: typeof evLevels.fw === "number" ? evLevels.fw : null,
+      muted_by: typeof evLevels.mu === "number" ? evLevels.mu : null,
+      gained: a.followers_gained, lost: a.followers_lost,
+    },
+    activity: a.activity, rewards: a.rewards, transfers: a.transfers, interest_pxs: a.interest_pxs,
+  };
 }
 
 function alertOut(a: Record<string, any>) {
@@ -695,6 +1015,27 @@ function alertOut(a: Record<string, any>) {
     value: a.value, threshold: a.threshold, opened: iso(a.opened_ts), updated: iso(a.updated_ts), closed: iso(a.closed_ts), note: a.note ?? null,
     metric_title: a.metric ? METRIC_BY_ID.get(a.metric)?.title ?? null : null,
   };
+}
+
+/**
+ * Progress of a catch-up replay asked by a migration (older blocks re-read with event writes only), or null.
+ * "replaying" while blocks are re-read; "rebuild_pending" until the job runner resets the rollups, after which
+ * the rollup states above show the rebuild's progress.
+ */
+function replayOf(rows: { job: string; last_bucket: number }[]) {
+  const get = (job: string) => rows.find((x) => x.job === job)?.last_bucket;
+  const next = get("replay_next");
+  const to = get("replay_to");
+  if (next !== undefined && to !== undefined) {
+    const retry = get("replay_retry_at");
+    return {
+      state: "replaying", next_block: next, to_block: to, remaining_blocks: Math.max(0, to - next + 1),
+      errors: get("replay_errors") ?? 0, retry_at: retry ? new Date(retry * 1000).toISOString() : null,
+    };
+  }
+  const done = get("replay_done");
+  if (done !== undefined) return { state: "rebuild_pending", next_block: done + 1, to_block: done, remaining_blocks: 0, errors: 0, retry_at: null };
+  return null;
 }
 
 function redactScanner(s: unknown): unknown {

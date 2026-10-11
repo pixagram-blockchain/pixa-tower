@@ -60,6 +60,20 @@ export function json(request: Request, body: unknown, maxAge: number, status = 2
   return new Response(text, { status, headers });
 }
 
+/** A text body (Markdown reports) with the same caching, ETag and security headers as JSON. */
+export function text(request: Request, body: string, maxAge: number, contentType = "text/markdown; charset=utf-8"): Response {
+  const etag = etagOf(body);
+  const headers: Record<string, string> = {
+    "content-type": contentType,
+    "cache-control": maxAge > 0 ? `public, max-age=${Math.min(maxAge, 60)}, s-maxage=${maxAge}` : "no-store",
+    etag,
+    ...CORS,
+    ...SECURITY,
+  };
+  if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
+  return new Response(body, { status: 200, headers });
+}
+
 export function errorResponse(request: Request, e: unknown): Response {
   if (e instanceof HttpError) return json(request, { error: { code: e.code, message: e.message } }, 0, e.status);
   console.log(JSON.stringify({ msg: "api_error", path: new URL(request.url).pathname, error: String((e as Error)?.stack ?? e) }));

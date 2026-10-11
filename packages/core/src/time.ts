@@ -1,7 +1,7 @@
 // Time helpers. All times are UTC Unix seconds. Weeks start Monday (ISO 8601).
 
-export type Grain = "hour" | "day" | "week" | "month";
-export const GRAINS: Grain[] = ["hour", "day", "week", "month"];
+export type Grain = "hour" | "day" | "week" | "month" | "year";
+export const GRAINS: Grain[] = ["hour", "day", "week", "month", "year"];
 
 /** Chain timestamps come without a zone ("2026-10-09T12:18:48") and are UTC. */
 export function chainTime(ts: string): number {
@@ -27,6 +27,8 @@ export function bucketStart(sec: number, grain: Grain): number {
     }
     case "month":
       return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) / 1000;
+    case "year":
+      return Date.UTC(d.getUTCFullYear(), 0, 1) / 1000;
   }
 }
 
@@ -42,7 +44,21 @@ export function bucketEnd(start: number, grain: Grain): number {
       const d = new Date(start * 1000);
       return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) / 1000;
     }
+    case "year": {
+      const d = new Date(start * 1000);
+      return Date.UTC(d.getUTCFullYear() + 1, 0, 1) / 1000;
+    }
   }
+}
+
+/** The bucket before `start` at the same grain. */
+export function bucketPrev(start: number, grain: Grain): number {
+  return bucketStart(start - 1, grain);
+}
+
+/** "2026-10-11" for a Unix time. */
+export function isoDate(sec: number): string {
+  return new Date(sec * 1000).toISOString().slice(0, 10);
 }
 
 /** All bucket starts of a grain that intersect [from, to). */
