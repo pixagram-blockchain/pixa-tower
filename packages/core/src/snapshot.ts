@@ -40,6 +40,18 @@ const SNAPSHOT_TABLES = ["accounts", "balances", "posting_grants", "witness_snap
 
 const BALANCE_COLS = `pixa, pxs, savings_pixa, savings_pxs, vests, delegated_out, received, withdraw_rate, to_withdraw, withdrawn,
   next_withdrawal_ts, reward_pixa, reward_pxs, reward_vests, hist_hour`;
+/** Columns of a balances row that are not balance levels. A row is written again only when one of them or a level changed. */
+const OTHER_COLS = ["proxy", "witnesses_voted_for", "recovery_account", "last_post_ts", "last_vote_ts", "proxied_vests"] as const;
+
+/**
+ * Accounts per chain request. An account comes with its profile, and on Pixa a profile carries a pixel-art
+ * avatar: 1,000 accounts are over 10 MB and take longer than the default call timeout.
+ */
+const ACCOUNT_PAGE = 200;
+const ACCOUNT_TIMEOUT_MS = 30_000;
+
+/** rollup_state job: time of the last refresh of every account (balances.updated_ts is the time a row last changed). */
+export const BALANCES_REFRESHED = "balances_refreshed";
 
 /** Sum of proxied_vsf_votes: stake that other accounts proxy to this one, at every proxy level. */
 function proxiedVests(a: Obj): number {
@@ -54,9 +66,15 @@ async function batch(db: D1Database, all: Stmt[], size = 400) {
   }
 }
 
+/** The same value once stored and read back: undefined and non-finite numbers are stored as NULL. */
+const stored = (v: unknown) => (v === undefined || (typeof v === "number" && !Number.isFinite(v)) ? null : v);
+const same = (a: unknown, b: unknown) => stored(a) === stored(b);
+
 /**
- * Refresh balances, recovery and posting grants: every account (pages of 1,000), or only `names`.
+ * Refresh balances, recovery and posting grants: every account (in pages), or only `names`.
  * Accounts whose balances changed get their new levels recorded in the current hour of account_history.
+ * Every account is read from the chain, but only what differs from the stored rows is written: on a quiet
+ * chain most accounts do not change between two refreshes, and D1 bills every row written.
  */
 export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: TowerConfig, now: number, names?: string[]): Promise<number> {
   let start = "";
@@ -66,37 +84,56 @@ export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: 
     let page: Obj[];
     let more: boolean;
     if (names) {
-      const chunk = names.slice(guard * 1000, guard * 1000 + 1000);
+      const chunk = names.slice(guard * ACCOUNT_PAGE, guard * ACCOUNT_PAGE + ACCOUNT_PAGE);
       if (chunk.length === 0) break;
-      const r = await client.call<{ accounts: Obj[] }>("database_api.find_accounts", { accounts: chunk });
+      const r = await client.call<{ accounts: Obj[] }>("database_api.find_accounts", { accounts: chunk }, { timeoutMs: ACCOUNT_TIMEOUT_MS });
       page = r.accounts ?? [];
-      more = names.length > (guard + 1) * 1000;
+      more = names.length > (guard + 1) * ACCOUNT_PAGE;
     } else {
-      const r = await client.call<{ accounts: Obj[] }>("database_api.list_accounts", { start, limit: 1000, order: "by_name" });
+      const r = await client.call<{ accounts: Obj[] }>("database_api.list_accounts", { start, limit: ACCOUNT_PAGE, order: "by_name" }, { timeoutMs: ACCOUNT_TIMEOUT_MS });
       page = (r.accounts ?? []).filter((a) => a.name !== start || start === "");
-      more = (r.accounts ?? []).length >= 1000;
+      more = (r.accounts ?? []).length >= ACCOUNT_PAGE;
       if (page.length) start = r.accounts[r.accounts.length - 1].name;
     }
     if (page.length === 0) break;
-    const prev = new Map<string, BalanceRow & { hist_hour: number | null }>();
+    // What is stored for these accounts: balances, the account row and posting grants.
+    type StoredBalance = BalanceRow & { hist_hour: number | null } & Record<(typeof OTHER_COLS)[number], unknown>;
+    type StoredAccount = { name: string; created_ts: number | null; recovery_account: string | null; is_system: number; is_portal: number };
+    const prev = new Map<string, StoredBalance>();
+    const known = new Map<string, StoredAccount>();
+    const grants = new Map<string, Set<string>>();
     for (let i = 0; i < page.length; i += 90) {
       const list = page.slice(i, i + 90).map((a) => a.name as string);
-      const rows = await all<BalanceRow & { account: string; hist_hour: number | null }>(
-        db, `SELECT account, ${BALANCE_COLS} FROM balances WHERE account IN (${list.map(() => "?").join(",")})`, ...list,
-      );
-      for (const r of rows) prev.set(r.account, r);
+      const marks = list.map(() => "?").join(",");
+      const [b, a, g] = await db.batch([
+        db.prepare(`SELECT account, ${BALANCE_COLS}, ${OTHER_COLS.join(", ")} FROM balances WHERE account IN (${marks})`).bind(...list),
+        db.prepare(`SELECT name, created_ts, recovery_account, is_system, is_portal FROM accounts WHERE name IN (${marks})`).bind(...list),
+        db.prepare(`SELECT account, grantee FROM posting_grants WHERE account IN (${marks})`).bind(...list),
+      ]);
+      for (const r of (b.results ?? []) as (StoredBalance & { account: string })[]) prev.set(r.account, r);
+      for (const r of (a.results ?? []) as StoredAccount[]) known.set(r.name, r);
+      for (const r of (g.results ?? []) as { account: string; grantee: string }[]) grants.set(r.account, (grants.get(r.account) ?? new Set()).add(r.grantee));
     }
     const changes: { account: string; prev: BalanceRow | undefined; next: BalanceRow }[] = [];
     const stmts: Stmt[] = [];
     for (const a of page) {
       const name: string = a.name;
       const created = a.created ? chainTime(a.created) : null;
-      stmts.push({
-        sql: `INSERT INTO accounts (name, created_ts, recovery_account, is_system, is_portal) VALUES (?,?,?,?,?)
-              ON CONFLICT(name) DO UPDATE SET created_ts = COALESCE(accounts.created_ts, excluded.created_ts),
-                recovery_account = excluded.recovery_account, is_system = excluded.is_system, is_portal = excluded.is_portal`,
-        params: [name, created && created > 0 ? created : null, a.recovery_account ?? null, cfg.systemAccounts.has(name) ? 1 : 0, PORTAL_RE.test(name) ? 1 : 0],
-      });
+      const account = {
+        created_ts: created && created > 0 ? created : null, recovery_account: a.recovery_account ?? null,
+        is_system: cfg.systemAccounts.has(name) ? 1 : 0, is_portal: PORTAL_RE.test(name) ? 1 : 0,
+      };
+      const row = known.get(name);
+      // The creation time is only ever filled in, never replaced (the scanner's is the block's).
+      if (!row || (row.created_ts === null && account.created_ts !== null) || !same(row.recovery_account, account.recovery_account)
+        || row.is_system !== account.is_system || row.is_portal !== account.is_portal) {
+        stmts.push({
+          sql: `INSERT INTO accounts (name, created_ts, recovery_account, is_system, is_portal) VALUES (?,?,?,?,?)
+                ON CONFLICT(name) DO UPDATE SET created_ts = COALESCE(accounts.created_ts, excluded.created_ts),
+                  recovery_account = excluded.recovery_account, is_system = excluded.is_system, is_portal = excluded.is_portal`,
+          params: [name, account.created_ts, account.recovery_account, account.is_system, account.is_portal],
+        });
+      }
       const nextTs = a.next_vesting_withdrawal ? chainTime(a.next_vesting_withdrawal) : null;
       const bal: BalanceRow = {
         pixa: toPixa(a.balance), pxs: toPxs(pick(a, ["pxs_balance", "hbd_balance"])), savings_pixa: toPixa(a.savings_balance),
@@ -107,32 +144,46 @@ export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: 
         reward_pixa: toPixa(pick(a, ["reward_pixa_balance", "reward_hive_balance"])), reward_pxs: toPxs(pick(a, ["reward_pxs_balance", "reward_hbd_balance"])),
         reward_vests: toVests(a.reward_vesting_balance),
       };
+      const other: Record<(typeof OTHER_COLS)[number], unknown> = {
+        proxy: a.proxy || null, witnesses_voted_for: Number(a.witnesses_voted_for ?? 0), recovery_account: a.recovery_account ?? null,
+        last_post_ts: a.last_post ? chainTime(a.last_post) : null, last_vote_ts: a.last_vote_time ? chainTime(a.last_vote_time) : null,
+        proxied_vests: proxiedVests(a),
+      };
       const before = prev.get(name);
       const record = !before || before.hist_hour === null || balancesChanged(before, bal);
       if (record) changes.push({ account: name, prev: before, next: bal });
-      stmts.push({
-        sql: `INSERT INTO balances (account, pixa, pxs, savings_pixa, savings_pxs, vests, delegated_out, received, withdraw_rate,
-                next_withdrawal_ts, to_withdraw, withdrawn, reward_pixa, reward_pxs, reward_vests, proxy, witnesses_voted_for,
-                recovery_account, last_post_ts, last_vote_ts, updated_ts, proxied_vests, hist_hour)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-              ON CONFLICT(account) DO UPDATE SET pixa=excluded.pixa, pxs=excluded.pxs, savings_pixa=excluded.savings_pixa,
-                savings_pxs=excluded.savings_pxs, vests=excluded.vests, delegated_out=excluded.delegated_out, received=excluded.received,
-                withdraw_rate=excluded.withdraw_rate, next_withdrawal_ts=excluded.next_withdrawal_ts, to_withdraw=excluded.to_withdraw,
-                withdrawn=excluded.withdrawn, reward_pixa=excluded.reward_pixa, reward_pxs=excluded.reward_pxs,
-                reward_vests=excluded.reward_vests, proxy=excluded.proxy, witnesses_voted_for=excluded.witnesses_voted_for,
-                recovery_account=excluded.recovery_account, last_post_ts=excluded.last_post_ts, last_vote_ts=excluded.last_vote_ts,
-                updated_ts=excluded.updated_ts, proxied_vests=excluded.proxied_vests, hist_hour=excluded.hist_hour`,
-        params: [
-          name, bal.pixa, bal.pxs, bal.savings_pixa, bal.savings_pxs, bal.vests, bal.delegated_out, bal.received, bal.withdraw_rate,
-          bal.next_withdrawal_ts, bal.to_withdraw, bal.withdrawn, bal.reward_pixa, bal.reward_pxs, bal.reward_vests,
-          a.proxy || null, Number(a.witnesses_voted_for ?? 0), a.recovery_account ?? null,
-          a.last_post ? chainTime(a.last_post) : null, a.last_vote_time ? chainTime(a.last_vote_time) : null, now,
-          proxiedVests(a), record ? hour : before?.hist_hour ?? null,
-        ],
-      });
-      stmts.push({ sql: `DELETE FROM posting_grants WHERE account = ?`, params: [name] });
-      for (const [grantee] of (a.posting?.account_auths ?? []) as [string, number][]) {
-        stmts.push({ sql: `INSERT OR IGNORE INTO posting_grants (account, grantee, updated_ts) VALUES (?,?,?)`, params: [name, grantee, now] });
+      const histHour = record ? hour : before?.hist_hour ?? null;
+      const unchanged = !!before && before.hist_hour === histHour
+        && (Object.keys(bal) as (keyof BalanceRow)[]).every((k) => same(before[k], bal[k])) && OTHER_COLS.every((k) => same(before[k], other[k]));
+      if (!unchanged) {
+        stmts.push({
+          sql: `INSERT INTO balances (account, pixa, pxs, savings_pixa, savings_pxs, vests, delegated_out, received, withdraw_rate,
+                  next_withdrawal_ts, to_withdraw, withdrawn, reward_pixa, reward_pxs, reward_vests, proxy, witnesses_voted_for,
+                  recovery_account, last_post_ts, last_vote_ts, updated_ts, proxied_vests, hist_hour)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(account) DO UPDATE SET pixa=excluded.pixa, pxs=excluded.pxs, savings_pixa=excluded.savings_pixa,
+                  savings_pxs=excluded.savings_pxs, vests=excluded.vests, delegated_out=excluded.delegated_out, received=excluded.received,
+                  withdraw_rate=excluded.withdraw_rate, next_withdrawal_ts=excluded.next_withdrawal_ts, to_withdraw=excluded.to_withdraw,
+                  withdrawn=excluded.withdrawn, reward_pixa=excluded.reward_pixa, reward_pxs=excluded.reward_pxs,
+                  reward_vests=excluded.reward_vests, proxy=excluded.proxy, witnesses_voted_for=excluded.witnesses_voted_for,
+                  recovery_account=excluded.recovery_account, last_post_ts=excluded.last_post_ts, last_vote_ts=excluded.last_vote_ts,
+                  updated_ts=excluded.updated_ts, proxied_vests=excluded.proxied_vests, hist_hour=excluded.hist_hour`,
+          params: [
+            name, bal.pixa, bal.pxs, bal.savings_pixa, bal.savings_pxs, bal.vests, bal.delegated_out, bal.received, bal.withdraw_rate,
+            bal.next_withdrawal_ts, bal.to_withdraw, bal.withdrawn, bal.reward_pixa, bal.reward_pxs, bal.reward_vests,
+            other.proxy, other.witnesses_voted_for, other.recovery_account, other.last_post_ts, other.last_vote_ts, now,
+            other.proxied_vests, histHour,
+          ],
+        });
+      }
+      // Posting grants: add the new ones, remove those the account withdrew.
+      const had = grants.get(name) ?? new Set<string>();
+      const has = new Set<string>(((a.posting?.account_auths ?? []) as [string, number][]).map(([grantee]) => grantee));
+      for (const grantee of had) {
+        if (!has.has(grantee)) stmts.push({ sql: `DELETE FROM posting_grants WHERE account = ? AND grantee = ?`, params: [name, grantee] });
+      }
+      for (const grantee of has) {
+        if (!had.has(grantee)) stmts.push({ sql: `INSERT OR IGNORE INTO posting_grants (account, grantee, updated_ts) VALUES (?,?,?)`, params: [name, grantee, now] });
       }
     }
     stmts.push(...(await balanceLevelStmts(db, hour, changes)));
@@ -140,22 +191,45 @@ export async function refreshAccounts(db: D1Database, client: ChainClient, cfg: 
     total += page.length;
     if (!more) break;
   }
+  if (!names) {
+    await db
+      .prepare(`INSERT INTO rollup_state (job, last_bucket, updated_at) VALUES (?,?,?) ON CONFLICT(job) DO UPDATE SET last_bucket = excluded.last_bucket, updated_at = excluded.updated_at`)
+      .bind(BALANCES_REFRESHED, now, now)
+      .run();
+  }
   return total;
 }
 
-/** Accounts touched by an operation since `since` (chain time): refreshed between full refreshes. */
-async function touchedAccounts(db: D1Database, since: number, limit = 5000): Promise<string[]> {
-  const rows = await all<{ a: string }>(
-    db,
-    `SELECT account AS a FROM op_log WHERE ts > ?1
-     UNION SELECT receiver FROM transfers WHERE ts > ?1
-     UNION SELECT account FROM rewards WHERE ts > ?1
-     UNION SELECT counterparty FROM stake_events WHERE ts > ?1 AND counterparty IS NOT NULL
-     UNION SELECT account FROM ledger_events WHERE ts > ?1
-     LIMIT ${limit}`,
-    since,
-  );
-  return rows.map((r) => r.a).filter((a) => typeof a === "string" && a.length > 0);
+/**
+ * Accounts whose balances may have moved in (since, until] (chain time): refreshed between full refreshes.
+ * Besides the accounts that signed an operation: both sides of transfers, rewards and interest, power-downs and
+ * returned delegations, conversions and both sides of market fills, and accounts created since.
+ * Two statements, because D1 allows five terms in a compound SELECT.
+ */
+async function touchedAccounts(db: D1Database, since: number, until: number, limit = 5000): Promise<string[]> {
+  const res = await db.batch([
+    db.prepare(
+      `SELECT account AS a FROM op_log INDEXED BY op_log_ts WHERE ts > ?1 AND ts <= ?2
+       UNION SELECT receiver FROM transfers WHERE ts > ?1 AND ts <= ?2
+       UNION SELECT sender FROM transfers WHERE ts > ?1 AND ts <= ?2
+       UNION SELECT account FROM rewards WHERE ts > ?1 AND ts <= ?2
+       UNION SELECT account FROM ledger_events WHERE ts > ?1 AND ts <= ?2
+       LIMIT ${limit}`,
+    ).bind(since, until),
+    db.prepare(
+      `SELECT account AS a FROM stake_events WHERE ts > ?1 AND ts <= ?2
+       UNION SELECT counterparty FROM stake_events WHERE ts > ?1 AND ts <= ?2 AND counterparty IS NOT NULL
+       UNION SELECT account FROM market_events WHERE ts > ?1 AND ts <= ?2
+       UNION SELECT json_extract(detail, '$.counterparty') FROM market_events WHERE ts > ?1 AND ts <= ?2 AND op = 'fill_order' AND json_valid(detail)
+       UNION SELECT name FROM accounts WHERE created_ts > ?1 AND created_ts <= ?2
+       LIMIT ${limit}`,
+    ).bind(since, until),
+  ]);
+  const names = new Set<string>();
+  for (const r of res) {
+    for (const row of (r.results ?? []) as { a: unknown }[]) if (typeof row.a === "string" && row.a.length > 0) names.add(row.a);
+  }
+  return [...names].slice(0, limit);
 }
 
 async function listWitnesses(client: ChainClient): Promise<Obj[]> {
@@ -202,7 +276,7 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
   if (opts.refreshBalances) await refreshAccounts(db, client, cfg, now);
   else if (cursor?.block_ts) {
     // Between full refreshes, refresh the accounts that operations touched in the last 10 minutes.
-    const touched = await touchedAccounts(db, cursor.block_ts - 600);
+    const touched = await touchedAccounts(db, cursor.block_ts - 600, cursor.block_ts);
     if (touched.length) await refreshAccounts(db, client, cfg, now, touched);
   }
   const lib = Number(dgp.last_irreversible_block_num);
@@ -293,6 +367,8 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
   const returnVotes = returnProposal ? Number(returnProposal.total_votes) : 0;
 
   // ---- content totals and live
+  // op_log is read through its time index, between two bounds: with a lower bound alone SQLite prefers to walk
+  // the whole table in account order for COUNT(DISTINCT account), every operation ever logged, on every snapshot.
   const totals = await first<Record<string, number>>(
     db,
     `SELECT
@@ -304,7 +380,8 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
        (SELECT COUNT(*) FROM accounts WHERE is_system = 0 AND is_portal = 0 AND created_ts IS NOT NULL) AS users,
        (SELECT COUNT(*) FROM accounts WHERE is_system = 1) AS system,
        (SELECT COALESCE(SUM(pending_payout_pxs), 0) FROM posts WHERE paid = 0) AS pending,
-       (SELECT COUNT(DISTINCT account) FROM op_log WHERE ts > ?1 - 900 AND type NOT IN ('feed_publish','witness_set_properties','witness_update')) AS live,
+       (SELECT COUNT(DISTINCT account) FROM op_log INDEXED BY op_log_ts WHERE ts > ?1 - 900 AND ts <= ?1
+          AND type NOT IN ('feed_publish','witness_set_properties','witness_update')) AS live,
        (SELECT COALESCE(SUM(CASE WHEN next_withdrawal_ts <= ?2 + 604800 THEN withdraw_rate ELSE 0 END), 0) FROM balances WHERE withdraw_rate > 0) AS pd7,
        (SELECT COALESCE(SUM(MIN(withdraw_rate * (1 + MAX(0, (?2 + 2592000 - next_withdrawal_ts) / 604800)), MAX(0, to_withdraw - withdrawn))), 0)
           FROM balances WHERE withdraw_rate > 0 AND next_withdrawal_ts <= ?2 + 2592000) AS pd30`,
@@ -353,7 +430,10 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
       sql: `INSERT INTO proposals (id, creator, receiver, daily_pay, start_ts, end_ts, subject, permlink, total_votes, status, updated_ts)
             VALUES (?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET receiver=excluded.receiver, daily_pay=excluded.daily_pay, start_ts=excluded.start_ts,
-              end_ts=excluded.end_ts, subject=excluded.subject, total_votes=excluded.total_votes, status=excluded.status, updated_ts=excluded.updated_ts`,
+              end_ts=excluded.end_ts, subject=excluded.subject, total_votes=excluded.total_votes, status=excluded.status, updated_ts=excluded.updated_ts
+            WHERE proposals.receiver IS NOT excluded.receiver OR proposals.daily_pay IS NOT excluded.daily_pay OR proposals.start_ts IS NOT excluded.start_ts
+              OR proposals.end_ts IS NOT excluded.end_ts OR proposals.subject IS NOT excluded.subject OR proposals.total_votes IS NOT excluded.total_votes
+              OR proposals.status IS NOT excluded.status`,
       params: [
         Number(p.id ?? p.proposal_id), p.creator, p.receiver, toPxs(p.daily_pay), chainTime(p.start_date), chainTime(p.end_date),
         String(p.subject ?? "").slice(0, 300), p.permlink, String(p.total_votes ?? "0"), p.status ?? null, now,
@@ -507,7 +587,9 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
         stmts.push({
           sql: `INSERT INTO communities (name, title, about, lang, type_id, subscribers, created_at, updated_ts) VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT(name) DO UPDATE SET title=excluded.title, about=excluded.about, lang=excluded.lang, type_id=excluded.type_id,
-                  subscribers=excluded.subscribers, updated_ts=excluded.updated_ts`,
+                  subscribers=excluded.subscribers, updated_ts=excluded.updated_ts
+                WHERE communities.title IS NOT excluded.title OR communities.about IS NOT excluded.about OR communities.lang IS NOT excluded.lang
+                  OR communities.type_id IS NOT excluded.type_id OR communities.subscribers IS NOT excluded.subscribers`,
           params: [c.name, String(c.title ?? "").slice(0, 64), String(c.about ?? "").slice(0, 200), c.lang ?? null, c.type_id ?? null,
             Number(c.subscribers ?? 0), c.created_at ?? null, now],
         });
@@ -529,7 +611,10 @@ export async function snapshot(db: D1Database, client: ChainClient, cfg: TowerCo
   );
   const tps = await first<{ tx: number }>(db, `SELECT COALESCE(SUM(tx_count), 0) AS tx FROM blocks WHERE ts > ?`, ingestedTs - HOUR);
   const dau = await first<{ n: number }>(
-    db, `SELECT COUNT(DISTINCT account) AS n FROM op_log WHERE ts > ? AND type NOT IN ('feed_publish','witness_set_properties','witness_update')`, ingestedTs - DAY,
+    db,
+    `SELECT COUNT(DISTINCT account) AS n FROM op_log INDEXED BY op_log_ts WHERE ts > ? AND ts <= ?
+       AND type NOT IN ('feed_publish','witness_set_properties','witness_update')`,
+    ingestedTs - DAY, ingestedTs,
   );
 
   return {

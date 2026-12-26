@@ -42,7 +42,9 @@ export async function fiveMinutes(env: Env, now: number): Promise<{ errors: stri
   });
 
   await step("rollup", async () => {
-    const r = await runHourly(env.DB, cfg, { maxHours: HOURS_PER_RUN, budgetMs: ROLLUP_BUDGET_MS });
+    // The open hour and day are refreshed on every run; the open week, month and year when an hour closes, or
+    // OPEN_PERIOD_REFRESH_MINUTES after their last refresh: each refresh reads the whole period again.
+    const r = await runHourly(env.DB, cfg, { maxHours: HOURS_PER_RUN, budgetMs: ROLLUP_BUDGET_MS, coarseEvery: cfg.openPeriodRefresh });
     if (r.hours) log("rollup_hourly", r);
   });
 

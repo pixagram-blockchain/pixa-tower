@@ -10,6 +10,9 @@
 //
 // Merging: counters add up; a level is [open, low, high, close] and merges into
 // [first open, lowest low, highest high, last close]; a closing value keeps the last one.
+//
+// Open buckets are rebuilt every few minutes, and D1 bills every row written: a bucket is read first and only
+// the rows that changed are written (writeEvents, rebuildBucket).
 
 import { all, first, type Stmt } from "./sql";
 import { bucketEnd, bucketStart, DAY, type Grain, HOUR } from "./time";
@@ -330,14 +333,46 @@ async function setState(db: D1Database, job: string, bucket: number) {
     .run();
 }
 
+const text = (h: HistData | null | undefined): string | null => (h ? JSON.stringify(h) : null);
+const inList = (list: string[]) => (list.length ? ` AND account IN (${list.map(() => "?").join(",")})` : "");
+/** The rows of one bucket (bound: grain, bucket, then the accounts): every account's through the bucket index, or the listed accounts' by key. */
+const bucketRows = (list: string[]) =>
+  `SELECT account, ev, bal FROM account_history${list.length ? "" : " INDEXED BY account_history_bucket"} WHERE grain = ? AND bucket = ?${inList(list)}`;
+
+/**
+ * Make the event counters of one bucket hold exactly `ev`, for `scope` (default: every account). Rows whose
+ * counters are the same are not written; an account with no events any more loses its counters, and its row
+ * when no balance level is left in it. Balance levels in the same rows are kept.
+ */
+async function writeEvents(db: D1Database, grain: Grain, bucket: number, ev: Map<string, HistData>, scope?: string[]): Promise<number> {
+  const chunks = scope ? Array.from({ length: Math.ceil(scope.length / 90) }, (_, i) => scope.slice(i * 90, i * 90 + 90)) : [[]];
+  let n = 0;
+  for (const list of chunks) {
+    const inScope = list.length ? new Set(list) : null;
+    const stored = await all<{ account: string; ev: string | null; bal: string | null }>(db, bucketRows(list), grain, bucket, ...list);
+    const before = new Map(stored.map((r) => [r.account, r]));
+    const changed: { account: string; data: HistData | null }[] = [];
+    for (const [account, data] of ev) {
+      if (inScope && !inScope.has(account)) continue;
+      n++;
+      if (before.get(account)?.ev !== JSON.stringify(data)) changed.push({ account, data });
+    }
+    const stmts: Stmt[] = upsertStmts("ev", grain, bucket, changed);
+    for (const r of stored) {
+      if (ev.has(r.account) || (r.ev === null && r.bal !== null)) continue;
+      // The balance level is tested again when the row is removed: the snapshot may have just written one.
+      if (r.ev !== null) stmts.push({ sql: `UPDATE account_history SET ev = NULL WHERE account = ? AND grain = ? AND bucket = ?`, params: [r.account, grain, bucket] });
+      stmts.push({ sql: `DELETE FROM account_history WHERE account = ? AND grain = ? AND bucket = ? AND ev IS NULL AND bal IS NULL`, params: [r.account, grain, bucket] });
+    }
+    await run(db, stmts);
+  }
+  return n;
+}
+
 /** Replace the event counters of one hour for every account. Balance levels in the same rows are kept. */
 export async function writeHourEvents(db: D1Database, hour: number) {
   const ev = await computeEvents(db, hour, hour + HOUR);
-  await run(db, [
-    { sql: `UPDATE account_history SET ev = NULL WHERE grain = 'hour' AND bucket = ?`, params: [hour] },
-    ...upsertStmts("ev", "hour", hour, [...ev].map(([account, data]) => ({ account, data }))),
-    { sql: `DELETE FROM account_history WHERE grain = 'hour' AND bucket = ? AND ev IS NULL AND bal IS NULL`, params: [hour] },
-  ]);
+  await writeEvents(db, "hour", hour, ev);
   return ev.size;
 }
 
@@ -358,45 +393,40 @@ export async function rebuildBucket(db: D1Database, grain: "day" | "week" | "mon
   const end = bucketEnd(bucket, grain);
   const child = CHILD[grain];
   const complete = bucket >= (await prunedBefore(db, child));
-  const filter = (list: string[]) => (list.length ? ` AND account IN (${list.map(() => "?").join(",")})` : "");
+  if (!complete) return writeEvents(db, grain, bucket, await computeEvents(db, bucket, end), accounts);
   const chunks = accounts ? Array.from({ length: Math.ceil(accounts.length / 90) }, (_, i) => accounts.slice(i * 90, i * 90 + 90)) : [[]];
   let n = 0;
-  if (!complete) {
-    const ev = await computeEvents(db, bucket, end);
-    for (const list of chunks) {
-      const scope = list.length ? list : null;
-      const stmts: Stmt[] = [{ sql: `UPDATE account_history SET ev = NULL WHERE grain = ? AND bucket = ?${filter(list)}`, params: [grain, bucket, ...list] }];
-      const rows = [...ev].filter(([a]) => !scope || scope.includes(a)).map(([account, data]) => ({ account, data }));
-      stmts.push(...upsertStmts("ev", grain, bucket, rows));
-      stmts.push({ sql: `DELETE FROM account_history WHERE grain = ? AND bucket = ? AND ev IS NULL AND bal IS NULL${filter(list)}`, params: [grain, bucket, ...list] });
-      await run(db, stmts);
-      n += rows.length;
-    }
-    return n;
-  }
   for (const list of chunks) {
-    const rows = await all<{ account: string; ev: string | null; bal: string | null }>(
-      db, `SELECT account, ev, bal FROM account_history WHERE grain = ? AND bucket >= ? AND bucket < ?${filter(list)} ORDER BY account, bucket`,
-      child, bucket, end, ...list,
-    );
+    const [inner, stored] = await db.batch([
+      db.prepare(`SELECT account, ev, bal FROM account_history WHERE grain = ? AND bucket >= ? AND bucket < ?${inList(list)} ORDER BY account, bucket`)
+        .bind(child, bucket, end, ...list),
+      db.prepare(bucketRows(list)).bind(grain, bucket, ...list),
+    ]);
+    type Row = { account: string; ev: string | null; bal: string | null };
     const groups = new Map<string, { ev: (HistData | null)[]; bal: (HistData | null)[] }>();
-    for (const r of rows) {
+    for (const r of (inner.results ?? []) as Row[]) {
       const g = groups.get(r.account) ?? { ev: [], bal: [] };
       g.ev.push(parseHist(r.ev));
       g.bal.push(parseHist(r.bal));
       groups.set(r.account, g);
     }
-    const merged = [...groups].map(([account, g]) => ({ account, ev: mergeHist(g.ev), bal: mergeHist(g.bal) }));
-    const stmts: Stmt[] = [{ sql: `UPDATE account_history SET ev = NULL, bal = NULL WHERE grain = ? AND bucket = ?${filter(list)}`, params: [grain, bucket, ...list] }];
-    for (let i = 0; i < merged.length; i += 19) {
-      const chunk = merged.slice(i, i + 19);
+    const before = new Map(((stored.results ?? []) as Row[]).map((r) => [r.account, r]));
+    const merged = [...groups].map(([account, g]) => ({ account, ev: text(mergeHist(g.ev)), bal: text(mergeHist(g.bal)) }));
+    // Only rows that changed are written; a row with nothing inside it any more is removed.
+    const changed = merged.filter((m) => (m.ev !== null || m.bal !== null) && (before.get(m.account)?.ev !== m.ev || before.get(m.account)?.bal !== m.bal));
+    const stmts: Stmt[] = [];
+    for (let i = 0; i < changed.length; i += 19) {
+      const chunk = changed.slice(i, i + 19);
       stmts.push({
         sql: `INSERT INTO account_history (account, grain, bucket, ev, bal) VALUES ${chunk.map(() => "(?,?,?,?,?)").join(",")}
               ON CONFLICT(account, grain, bucket) DO UPDATE SET ev = excluded.ev, bal = excluded.bal`,
-        params: chunk.flatMap((m) => [m.account, grain, bucket, m.ev ? JSON.stringify(m.ev) : null, m.bal ? JSON.stringify(m.bal) : null]),
+        params: chunk.flatMap((m) => [m.account, grain, bucket, m.ev, m.bal]),
       });
     }
-    stmts.push({ sql: `DELETE FROM account_history WHERE grain = ? AND bucket = ? AND ev IS NULL AND bal IS NULL${filter(list)}`, params: [grain, bucket, ...list] });
+    const kept = new Set(merged.filter((m) => m.ev !== null || m.bal !== null).map((m) => m.account));
+    for (const account of before.keys()) {
+      if (!kept.has(account)) stmts.push({ sql: `DELETE FROM account_history WHERE account = ? AND grain = ? AND bucket = ?`, params: [account, grain, bucket] });
+    }
     await run(db, stmts);
     n += merged.length;
   }
@@ -435,12 +465,7 @@ export async function recomputeHistory(db: D1Database, from: number, to: number)
         for (let h = b; h < bucketEnd(b, "day"); h += HOUR) await writeHourEvents(db, h);
       }
       if (b < (await prunedBefore(db, grain))) continue; // that bucket's rows were pruned
-      const ev = await computeEvents(db, b, bucketEnd(b, grain));
-      await run(db, [
-        { sql: `UPDATE account_history SET ev = NULL WHERE grain = ? AND bucket = ?`, params: [grain, b] },
-        ...upsertStmts("ev", grain, b, [...ev].map(([account, data]) => ({ account, data }))),
-        { sql: `DELETE FROM account_history WHERE grain = ? AND bucket = ? AND ev IS NULL AND bal IS NULL`, params: [grain, b] },
-      ]);
+      await writeEvents(db, grain, b, await computeEvents(db, b, bucketEnd(b, grain)));
       n++;
     }
   }
