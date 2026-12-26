@@ -7,7 +7,7 @@ import { isNullKey } from "./governance";
 import { median } from "./formulas";
 import { pixaEq, pricesAt } from "./prices";
 import { all, first } from "./sql";
-import { STAKE_BANDS } from "./stats";
+import { ENGAGEMENT_7D, STAKE_BANDS } from "./stats";
 import { bucketEnd, bucketPrev, bucketStart, DAY, HOUR, isoDate, type Grain } from "./time";
 
 export type ReportKind = "witnesses" | "finance" | "statistics";
@@ -586,11 +586,7 @@ async function statisticsReport(c: Ctx): Promise<Report> {
      UNION ALL SELECT 'bytes:' || CASE WHEN body_bytes < 1024 THEN '<1KB' WHEN body_bytes < 10240 THEN '1-10KB' WHEN body_bytes < 102400 THEN '10-100KB' ELSE '>=100KB' END, COUNT(*)
      FROM posts WHERE kind = 'artwork' AND body_bytes IS NOT NULL AND created_ts >= ?1 AND created_ts < ?2 GROUP BY 1`, ...range);
   // Engagement within 7 days, for the artworks whose 7 days have passed: those published 7 days before the period.
-  const engagement = await q<{ votes: number; comments: number }>(db,
-    `SELECT (SELECT COUNT(*) FROM votes v WHERE v.author = p.author AND v.permlink = p.permlink AND v.percent <> 0 AND v.voter <> p.author AND v.ts < p.created_ts + 604800) AS votes,
-            (SELECT COUNT(*) FROM posts x WHERE x.root_author = p.author AND x.root_permlink = p.permlink AND x.kind = 'reply' AND x.author <> p.author
-               AND x.created_ts < p.created_ts + 604800) AS comments
-     FROM posts p WHERE p.kind = 'artwork' AND p.created_ts >= ? AND p.created_ts < ?`, c.start - 7 * DAY, c.end - 7 * DAY);
+  const engagement = await q<{ votes: number; comments: number }>(db, ENGAGEMENT_7D, c.start - 7 * DAY, c.end - 7 * DAY);
   const topArtists = await q(db,
     `SELECT r.account, SUM(${pixaEq(p, "r.")}) AS v FROM rewards r JOIN posts x ON x.author = r.author AND x.permlink = r.permlink
      WHERE r.type = 'author' AND x.kind = 'artwork' AND r.ts >= ? AND r.ts < ? GROUP BY r.account ORDER BY v DESC, r.account LIMIT 10`, ...range);

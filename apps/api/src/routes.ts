@@ -2,7 +2,7 @@
 // lookup with a LIMIT: D1 runs one query at a time, so the API must never stall ingestion.
 
 import {
-  all, bucketEnd, bucketStart, buildReport, DAY, first, gini, HOUR, isoDate, levelsBefore, loadConfig, mergeHist, METRICS, METRIC_BY_ID, nakamoto,
+  all, BALANCES_REFRESHED, bucketEnd, bucketStart, buildReport, DAY, first, gini, HOUR, isoDate, levelsBefore, loadConfig, mergeHist, METRICS, METRIC_BY_ID, nakamoto,
   parseTimeArg, PXP_BUCKETS, pxpBucket, readHistory, REPORT_KINDS, REPORT_PERIODS, run, series,
   type Grain, type HistData, type Report, type ReportKind, type ReportPeriod,
 } from "@tower/core";
@@ -99,17 +99,21 @@ async function latestGauges(env: ApiEnv, metrics: string[]): Promise<Record<stri
     const g = METRIC_BY_ID.get(m)?.grains[0] ?? "hour";
     byGrain.set(g, [...(byGrain.get(g) ?? []), m]);
   }
-  for (const [grain, list] of byGrain) {
-    const placeholders = list.map(() => "?").join(",");
-    const rows = await all<{ metric: string; dim: string; value: number | null; extra: string | null; bucket: number }>(
-      env.DB,
-      `SELECT m.metric, m.dim, m.value, m.extra, m.bucket FROM metric_rollup m
-       JOIN (SELECT metric, MAX(bucket) AS b FROM metric_rollup WHERE grain = ? AND metric IN (${placeholders}) GROUP BY metric) l
-         ON l.metric = m.metric AND l.b = m.bucket
-       WHERE m.grain = ?`,
-      grain, ...list, grain,
-    );
-    for (const r of rows) (out[r.metric] ??= []).push({ dim: r.dim, value: r.value, extra: parseExtra(r.extra), bucket: r.bucket });
+  // One statement per metric, each through the (grain, bucket) index: the newest bucket that holds the metric is
+  // found walking back from the latest bucket, then only that bucket's rows of the metric are read. A join on
+  // MAX(bucket) reads every row of the grain instead, the whole hourly history for each request.
+  const wanted = [...byGrain].flatMap(([grain, list]) => list.map((metric) => ({ grain, metric })));
+  if (wanted.length === 0) return out;
+  const res = await env.DB.batch(wanted.map(({ grain, metric }) =>
+    env.DB.prepare(
+      `SELECT metric, dim, value, extra, bucket FROM metric_rollup INDEXED BY metric_rollup_bucket
+       WHERE grain = ?1 AND metric = ?2 AND bucket = (
+         SELECT bucket FROM metric_rollup INDEXED BY metric_rollup_bucket WHERE grain = ?1 AND metric = ?2 ORDER BY bucket DESC LIMIT 1)`,
+    ).bind(grain, metric)));
+  for (const r of res) {
+    for (const x of (r.results ?? []) as { metric: string; dim: string; value: number | null; extra: string | null; bucket: number }[]) {
+      (out[x.metric] ??= []).push({ dim: x.dim, value: x.value, extra: parseExtra(x.extra), bucket: x.bucket });
+    }
   }
   return out;
 }
@@ -381,14 +385,18 @@ export function buildRouter(): Router<ApiEnv> {
     if (!latest?.ts) return json(request, { data: [], meta: await meta(env) }, 60);
     const p = await prices(env);
     const t = await ingestedTs(env);
-    const rows = await all<Record<string, any>>(
-      env.DB,
-      `SELECT s.*, (SELECT COUNT(*) FROM witness_missed m WHERE m.witness = s.witness AND m.ts >= ?2) AS missed_24h,
-              (SELECT COUNT(*) FROM blocks b WHERE b.witness = s.witness AND b.ts >= ?2) AS produced_24h,
-              (SELECT COUNT(*) FROM witness_votes v WHERE v.witness = s.witness) AS voters
-       FROM witness_snapshots s WHERE s.ts = ?1 ORDER BY CAST(s.votes AS REAL) DESC`,
-      latest.ts, t - DAY,
-    );
+    // The last 24 hours of blocks and missed slots are read once and grouped, not once for every witness.
+    const [snapshot, missed, produced, voters] = await env.DB.batch([
+      env.DB.prepare(`SELECT s.* FROM witness_snapshots s WHERE s.ts = ? ORDER BY CAST(s.votes AS REAL) DESC`).bind(latest.ts),
+      env.DB.prepare(`SELECT witness, COUNT(*) AS n FROM witness_missed WHERE ts >= ? AND ts <= ? GROUP BY witness`).bind(t - DAY, t),
+      env.DB.prepare(`SELECT witness, COUNT(*) AS n FROM blocks WHERE ts >= ? AND ts <= ? GROUP BY witness`).bind(t - DAY, t),
+      env.DB.prepare(`SELECT witness, COUNT(*) AS n FROM witness_votes GROUP BY witness`),
+    ]);
+    const countOf = (r: D1Result) => new Map(((r.results ?? []) as { witness: string; n: number }[]).map((x) => [x.witness, x.n]));
+    const [missedBy, producedBy, votersOf] = [countOf(missed), countOf(produced), countOf(voters)];
+    const rows: Record<string, any>[] = ((snapshot.results ?? []) as Record<string, any>[]).map((w) => ({
+      ...w, missed_24h: missedBy.get(w.witness) ?? 0, produced_24h: producedBy.get(w.witness) ?? 0, voters: votersOf.get(w.witness) ?? 0,
+    }));
     const feeds = rows.filter((w) => w.feed_base).map((w) => w.feed_quote / w.feed_base).sort((a, b) => a - b);
     const med = feeds.length ? feeds[Math.floor(feeds.length / 2)] : null;
     return json(request, {
@@ -569,7 +577,10 @@ export function buildRouter(): Router<ApiEnv> {
   r.add("GET", "/v1/accounts/{name}", 60, { summary: "Public facts the Tower holds about an account: creation, milestones, activity by day, balances" }, async ({ request, env, params }) => {
     const a = await first<Record<string, any>>(env.DB, `SELECT * FROM accounts WHERE name = ?`, params.name);
     if (!a) throw notFound(`unknown account ${params.name}`);
-    const b = await first<Record<string, any>>(env.DB, `SELECT * FROM balances WHERE account = ?`, params.name);
+    // A balances row is written when it changes; the time every account was last read from the chain is kept apart.
+    const b = await first<Record<string, any>>(
+      env.DB, `SELECT b.*, (SELECT last_bucket FROM rollup_state WHERE job = '${BALANCES_REFRESHED}') AS refreshed_ts FROM balances b WHERE b.account = ?`, params.name,
+    );
     const t = await ingestedTs(env);
     const activity = await all<{ day: number; ops: number }>(
       env.DB, `SELECT (ts / 86400) * 86400 AS day, COUNT(*) AS ops FROM op_log WHERE account = ? AND ts >= ? GROUP BY day ORDER BY day`, params.name, t - 90 * DAY,
@@ -593,7 +604,7 @@ export function buildRouter(): Router<ApiEnv> {
         balances: b ? {
           pixa: b.pixa / 1e3, pxs: b.pxs / 1e3, savings_pixa: b.savings_pixa / 1e3, savings_pxs: b.savings_pxs / 1e3,
           pxp: (b.vests / 1e6) * p.vestsToPixa, delegated_out_pxp: (b.delegated_out / 1e6) * p.vestsToPixa, received_pxp: (b.received / 1e6) * p.vestsToPixa,
-          updated: iso(b.updated_ts),
+          updated: iso(Math.max(b.updated_ts ?? 0, b.refreshed_ts ?? 0) || null),
         } : null,
         activity_90d: activity.map((x) => ({ day: new Date(x.day * 1000).toISOString().slice(0, 10), ops: x.ops })),
       },

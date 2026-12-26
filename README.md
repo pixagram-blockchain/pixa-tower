@@ -41,7 +41,8 @@ packages/core/src/     shared logic, no Worker APIs: parser, assets, RPC client,
                        reports (reports.ts), alerts, formulas, prices, governance arithmetic
 apps/core/             tower-core Worker (scanner, crons, queue) + wrangler.jsonc
 apps/api/              tower-api Worker (routes, Access verification, OpenAPI) + wrangler.jsonc
-migrations/            D1 schema (0001), seed thresholds (0002), reports, account history and the year grain (0003)
+migrations/            D1 schema (0001), seed thresholds (0002), reports, account history and the year grain (0003),
+                       the operation-type index (0004)
 scripts/               setup, deploy, migrate, secrets, admin CLI, fixture fetcher, docs generator
 test/                  vitest suites on real Pixa blocks (test/fixtures) and a D1 stand-in on node:sqlite
 docs/METRICS.md        every metric with its definition (generated)
@@ -131,7 +132,8 @@ Worker vars of `tower-core` (`apps/core/wrangler.jsonc`, per environment):
 | `MAX_BLOCKS_PER_TICK` | `2000` | Blocks per alarm tick (each tick also stops after 20 s) |
 | `VERIFY_SECOND_NODE` | `true` | With two or more nodes, the last block of every range must have the same id on a second node |
 | `ARCHIVE_RAW` | `false` (staging), `true` (production) | Write raw blocks to R2 |
-| `BALANCE_FULL_REFRESH_MAX` | `20000` | Below this many accounts, balances are refreshed every 5 minutes; above, once a day |
+| `BALANCE_FULL_REFRESH_MAX` | `20000` | Below this many accounts, every account is read from the chain every 5 minutes; above, once a day, and the accounts touched by an operation every 5 minutes. An account comes with its profile (about 14 KB on average, pixel-art avatar included): a full read of 780 accounts is 11 MB from the node |
+| `OPEN_PERIOD_REFRESH_MINUTES` | `60` | How often the rollups refresh the week, month and year still open (they are also refreshed whenever an hour closes). The open hour and day are refreshed every 5 minutes. `0`: every 5 minutes, at the cost of reading the month's events 288 times a day |
 | `PUBLIC_BASE_URL` | | Used in alert links |
 
 `tower-api` vars: `PUBLIC_BASE_URL`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `STALE_RED_BLOCKS` (default 1200: above this lag, responses carry `x-tower-stale: 1`).
@@ -176,7 +178,7 @@ Admin (Cloudflare Access): `PUT|DELETE /v1/admin/thresholds/{metric}`, `POST /v1
 [`docs/METRICS.md`](docs/METRICS.md) lists all of them. Grains: hour, day, ISO week, month and year (UTC). Four kinds:
 
 - **counter**: computed per hour from event tables; day, week and month are sums of hours, a year the sum of its months.
-- **range**: computed over each period directly. Distinct counts (active accounts) are never summed.
+- **range**: computed over each period directly. Distinct counts (active accounts) are never summed. The four block metrics (`tps`, `tx_per_block`, `block_utilization`, `block_production`) are computed from the blocks for an hour only; for a day, week, month and year they are derived from that period's counters and the peaks of the periods inside it, which gives the same values without reading every block of the period again.
 - **daily**: computed once per closed day; cohort metrics (funnel, retention) are recomputed for the last 13 weeks every day, since accounts keep reaching milestones.
 - **gauge**: written by the snapshotter every 5 minutes; each hour, day, week and month keeps its last value.
 
@@ -204,7 +206,8 @@ Witness, finance and statistics reports for every day, ISO week and month, each 
 - **Content classification**: reply if `parent_author` is set; blog if the category is a `portal-…`; artwork if the body is an image data URI (no `<`, no line break); blog if `format` is `markdown`. Artwork dimensions are read from the WebP header; the body itself is never stored, only its size and SHA-256.
 - **Amounts** are integers in the smallest unit; both the legacy string and the NAI form are read, and both Hive and Pixa field names (the gateway renames some).
 - **PXP** is VESTS × `total_vesting_fund_pixa ÷ total_vesting_shares`, from the latest snapshot. Never a constant.
-- **D1 limits.** Append-only inserts are merged into multi-row statements (100 bound parameters each), and per-account updates are written once per range.
+- **D1 limits.** Append-only inserts are merged into multi-row statements (100 bound parameters each), and per-account updates are written once per range. A compound SELECT has at most five terms.
+- **D1 cost.** D1 bills every row written and every row scanned, and the jobs run 288 times a day, so each job writes differences only: a rollup bucket, an account-history bucket, an account's balances, its posting grants and a gauge are read first and written when they changed. Open hours and days are recomputed on every run, open weeks, months and years once an hour. A query on a time range gives both bounds: with a lower bound alone SQLite may walk the whole table. Where SQLite would pick the wrong index (it has no statistics on D1), the query names the index (`INDEXED BY`). `test/cost.test.ts` holds these rules.
 
 ## Operations
 
@@ -222,14 +225,16 @@ Witness, finance and statistics reports for every day, ISO week and month, each 
 | Read a report | `node scripts/admin.mjs report witnesses week 2026-10-05 --md` |
 | Rebuild a stored report | `node scripts/admin.mjs rebuild-report week 2026-10-05 [witnesses]` |
 | Logs | `npx wrangler tail tower-core` |
+| What D1 is billed for | `npx wrangler d1 insights tower-db --sort-type=sum --sort-by=reads` (then `--sort-by=writes`): the statements that read and write the most rows |
 
 Retention (daily job): `op_log` and hourly rollups 400 days; 5-minute snapshots 30 days, then hourly. Account history: hours 48 hours, days 62 days, weeks 2 years. After a parser fix, `node scripts/admin.mjs recompute account_history <from>` rebuilds the per-account counters from the events; balance levels are kept, since they exist nowhere else. When `tower-db` approaches 6 GB, move closed years of event tables to a second database and to R2; the API reads rollups only, so it is unaffected.
 
 ## Tests
 
 ```bash
-npm test                 # 61 tests: parser, idempotency, payout cycle, rollups, every metric's SQL, alerts, review regressions,
-                         # account history, the year grain, every report, and the catch-up replay (backoff, gaps, reset)
+npm test                 # 68 tests: parser, idempotency, payout cycle, rollups, every metric's SQL, alerts, review regressions,
+                         # account history, the year grain, every report, the catch-up replay (backoff, gaps, reset),
+                         # and what keeps D1 usage low (unchanged rows are not written, no whole-table reads)
 LIVE=1 npm test          # + 2 tests: snapshot and a 300-block ingest against the live chain
 npm run fixtures -- --post author/permlink --out test/fixtures/sample.json --append
 ```

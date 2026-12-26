@@ -1,5 +1,12 @@
 // Rollup engine: turns event tables into metric_rollup rows.
-// Every step recomputes whole buckets (delete + insert), so it can be re-run at any time.
+// Every step recomputes whole buckets, so it can be re-run at any time. D1 bills every row written and every
+// row scanned, and an open bucket is recomputed every few minutes, so:
+//   - a bucket is written as a difference: rows that did not change are not written again, and only rows the
+//     metric no longer produces are deleted;
+//   - metrics that follow exactly from rows already stored are derived from them instead of scanning the
+//     event tables of the whole period again (see deriveBlockRanges);
+//   - the open week, month and year are refreshed once an hour (runHourly's `coarseEvery`), the open hour and
+//     day on every run.
 
 import type { TowerConfig } from "./config";
 import { gini, median, nakamoto, PXP_BUCKETS, pxpBucket, topShare } from "./formulas";
@@ -20,22 +27,23 @@ export interface MetricRow {
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 
+const cleanValue = (v: number | null | undefined): number | null => (v === null || v === undefined || !Number.isFinite(v) ? null : v);
+const extraText = (e: unknown): string | null => (e === undefined || e === null ? null : typeof e === "string" ? e : JSON.stringify(e));
+const versionOf = (metric: string) => METRIC_BY_ID.get(metric)?.version ?? 1;
+
+/**
+ * Upserts that leave a row alone when its value, extra and definition version are what is stored already: an
+ * unchanged row costs no write. `computed_at` is therefore the time the row last changed.
+ */
 function upsertRows(rows: MetricRow[], computedAt: number): Stmt[] {
   return rows.map((r) => ({
     sql: `INSERT INTO metric_rollup (metric, grain, dim, bucket, value, extra, def_version, computed_at) VALUES (?,?,?,?,?,?,?,?)
           ON CONFLICT(metric, grain, dim, bucket) DO UPDATE SET value=excluded.value, extra=excluded.extra,
-            def_version=excluded.def_version, computed_at=excluded.computed_at`,
-    params: [
-      r.metric, r.grain, r.dim ?? "", r.bucket,
-      r.value === null || r.value === undefined || !Number.isFinite(r.value) ? null : r.value,
-      r.extra === undefined || r.extra === null ? null : typeof r.extra === "string" ? r.extra : JSON.stringify(r.extra),
-      METRIC_BY_ID.get(r.metric)?.version ?? 1, computedAt,
-    ],
+            def_version=excluded.def_version, computed_at=excluded.computed_at
+          WHERE metric_rollup.value IS NOT excluded.value OR metric_rollup.extra IS NOT excluded.extra
+            OR metric_rollup.def_version IS NOT excluded.def_version`,
+    params: [r.metric, r.grain, r.dim ?? "", r.bucket, cleanValue(r.value), extraText(r.extra), versionOf(r.metric), computedAt],
   }));
-}
-
-function clearBucket(metric: string, grain: Grain, bucket: number): Stmt {
-  return { sql: `DELETE FROM metric_rollup WHERE metric = ? AND grain = ? AND bucket = ?`, params: [metric, grain, bucket] };
 }
 
 async function batch(db: D1Database, stmts: Stmt[], size = 400) {
@@ -44,10 +52,43 @@ async function batch(db: D1Database, stmts: Stmt[], size = 400) {
   }
 }
 
+/** Metric ids are constants of the catalogue ([a-z0-9_]): safe to inline, which keeps bound parameters under D1's limit. */
+const idList = (ids: string[]) => ids.map((id) => `'${id.replace(/'/g, "''")}'`).join(",");
+
+/**
+ * Make one bucket of some metrics hold exactly `rows`. The rows stored are read first (one index range, the
+ * bucket's own rows), then only the differences are written: new and changed rows are upserted, rows the
+ * metrics no longer produce are deleted, and rows that are the same are left alone.
+ */
+async function syncBucket(db: D1Database, metrics: string[], grain: Grain, bucket: number, rows: MetricRow[]) {
+  if (metrics.length === 0) return;
+  const stored = await all<{ metric: string; dim: string; value: number | null; extra: string | null; def_version: number }>(
+    db,
+    `SELECT metric, dim, value, extra, def_version FROM metric_rollup INDEXED BY metric_rollup_bucket
+     WHERE grain = ? AND bucket = ? AND metric IN (${idList(metrics)})`,
+    grain, bucket,
+  );
+  const key = (metric: string, dim: string) => `${metric}\u0000${dim}`;
+  const before = new Map(stored.map((r) => [key(r.metric, r.dim), r]));
+  const wanted = new Set<string>();
+  const changed: MetricRow[] = [];
+  for (const r of rows) {
+    const k = key(r.metric, r.dim ?? "");
+    wanted.add(k);
+    const old = before.get(k);
+    if (old && old.value === cleanValue(r.value) && old.extra === extraText(r.extra) && old.def_version === versionOf(r.metric)) continue;
+    changed.push(r);
+  }
+  const stmts: Stmt[] = stored
+    .filter((r) => !wanted.has(key(r.metric, r.dim)))
+    .map((r) => ({ sql: `DELETE FROM metric_rollup WHERE metric = ? AND grain = ? AND dim = ? AND bucket = ?`, params: [r.metric, grain, r.dim, bucket] }));
+  stmts.push(...upsertRows(changed, nowSec()));
+  await batch(db, stmts);
+}
+
 /** Write rows for one metric bucket, replacing whatever was there. */
 export async function replaceBucket(db: D1Database, metric: string, grain: Grain, bucket: number, rows: Omit<MetricRow, "metric" | "grain" | "bucket">[]) {
-  const full = rows.map((r) => ({ ...r, metric, grain, bucket }));
-  await batch(db, [clearBucket(metric, grain, bucket), ...upsertRows(full, nowSec())]);
+  await syncBucket(db, [metric], grain, bucket, rows.map((r) => ({ ...r, metric, grain, bucket })));
 }
 
 /** Upsert gauge values into the current bucket of each of the metric's grains (last value wins). */
@@ -67,7 +108,10 @@ export async function syncMetricDefs(db: D1Database) {
     METRICS.map((m) => ({
       sql: `INSERT INTO metric_defs (metric, title, unit, section, grains, kind, description, def_version) VALUES (?,?,?,?,?,?,?,?)
             ON CONFLICT(metric) DO UPDATE SET title=excluded.title, unit=excluded.unit, section=excluded.section, grains=excluded.grains,
-              kind=excluded.kind, description=excluded.description, def_version=excluded.def_version`,
+              kind=excluded.kind, description=excluded.description, def_version=excluded.def_version
+            WHERE metric_defs.title IS NOT excluded.title OR metric_defs.unit IS NOT excluded.unit OR metric_defs.section IS NOT excluded.section
+              OR metric_defs.grains IS NOT excluded.grains OR metric_defs.kind IS NOT excluded.kind
+              OR metric_defs.description IS NOT excluded.description OR metric_defs.def_version IS NOT excluded.def_version`,
       params: [m.id, m.title, m.unit, m.section, m.grains.join(","), m.kind, m.description, m.version],
     })),
   );
@@ -124,9 +168,7 @@ async function runSqlMetrics(db: D1Database, cfg: TowerConfig, defs: MetricDef[]
 }
 
 async function writeBuckets(db: D1Database, rows: MetricRow[], defs: MetricDef[], grain: Grain, bucket: number) {
-  const stmts: Stmt[] = defs.map((d) => clearBucket(d.id, grain, bucket));
-  stmts.push(...upsertRows(rows, nowSec()));
-  await batch(db, stmts);
+  await syncBucket(db, defs.map((d) => d.id), grain, bucket, rows);
 }
 
 /** Counters at hour grain + range metrics at hour grain, for one hour. */
@@ -136,35 +178,113 @@ export async function computeHour(db: D1Database, cfg: TowerConfig, hour: number
   await writeBuckets(db, rows, defs, "hour", hour);
 }
 
+// ------------------------------------------------------------------ range metrics derived from stored rows
+
+/**
+ * Range metrics over the `blocks` table. Above the hour they follow exactly from rows already stored: the
+ * bucket's own counters (transactions, blocks, bytes, missed blocks, each the sum of its hours) and, for the
+ * peaks, the peaks of the buckets inside it. Scanning the blocks again would read every block of the period,
+ * about 860,000 for a month, on every refresh of the open bucket.
+ */
+const BLOCK_RANGES = ["tps", "tx_per_block", "block_utilization", "block_production"];
+const BLOCK_COUNTERS = ["transactions", "blocks_produced", "chain_bytes", "witness_missed_blocks"];
+/** The grain whose rows make up a bucket: weeks and months are whole days, a year is whole months. */
+const INNER: Record<Exclude<Grain, "hour">, Grain> = { day: "hour", week: "day", month: "day", year: "month" };
+
+async function deriveBlockRanges(db: D1Database, grain: Exclude<Grain, "hour">, bucket: number): Promise<MetricRow[]> {
+  const end = bucketEnd(bucket, grain);
+  const peak = (metric: string, dim: string) =>
+    `SELECT '${metric}' AS metric, MAX(value) AS value FROM metric_rollup WHERE metric = '${metric}' AND grain = ?1 AND dim = '${dim}' AND bucket >= ?2 AND bucket < ?3`;
+  const [counters, peaks, size] = await db.batch([
+    db.prepare(
+      `SELECT metric, dim, value FROM metric_rollup INDEXED BY metric_rollup_bucket WHERE grain = ? AND bucket = ? AND metric IN (${idList(BLOCK_COUNTERS)})`,
+    ).bind(grain, bucket),
+    db.prepare(`${peak("tps", "peak")} UNION ALL ${peak("tx_per_block", "max")} UNION ALL ${peak("block_utilization", "peak")}`).bind(INNER[grain], bucket, end),
+    db.prepare(`SELECT max_block_size FROM chain_snapshots ORDER BY ts DESC LIMIT 1`),
+  ]);
+  const by = new Map<string, Map<string, number>>(BLOCK_COUNTERS.map((m) => [m, new Map()]));
+  for (const r of (counters.results ?? []) as { metric: string; dim: string; value: number | null }[]) by.get(r.metric)?.set(r.dim, r.value ?? 0);
+  const total = (metric: string) => by.get(metric)!.get("") ?? 0;
+  const top = new Map(((peaks.results ?? []) as { metric: string; value: number | null }[]).map((r) => [r.metric, r.value]));
+  // As in the metric's SQL: the latest snapshot's limit, 2 MB before the first snapshot; a zero limit gives no ratio.
+  const maxBlockSize = ((size.results ?? [])[0] as { max_block_size: number | null } | undefined)?.max_block_size ?? 2097152;
+
+  const tx = total("transactions");
+  const blocks = total("blocks_produced");
+  const bytes = total("chain_bytes");
+  const missed = total("witness_missed_blocks");
+  const row = (metric: string, dim: string, value: number | null, extra?: unknown): MetricRow => ({ metric, grain, dim, bucket, value, extra });
+  const share = (p: number, m: number) => ({ value: p + m ? p / (p + m) : null, extra: { produced: p, missed: m } });
+
+  const out: MetricRow[] = [
+    row("tps", "avg", tx / (end - bucket)),
+    row("tps", "peak", top.get("tps") ?? 0),
+    row("tx_per_block", "avg", blocks ? tx / blocks : null),
+    row("tx_per_block", "max", top.get("tx_per_block") ?? null),
+    row("block_utilization", "avg", blocks && maxBlockSize ? bytes / blocks / maxBlockSize : null),
+    row("block_utilization", "peak", top.get("block_utilization") ?? null),
+  ];
+  const whole = share(blocks, missed);
+  out.push(row("block_production", "", whole.value, whole.extra));
+  const produced = by.get("blocks_produced")!;
+  const missedBy = by.get("witness_missed_blocks")!;
+  for (const w of new Set([...produced.keys(), ...missedBy.keys()])) {
+    if (w === "") continue;
+    const one = share(produced.get(w) ?? 0, missedBy.get(w) ?? 0);
+    out.push(row("block_production", w, one.value, one.extra));
+  }
+  return out;
+}
+
 /**
  * Day, week, month or year bucket: counters summed from finer rows (hours; months for a year), range metrics
- * run over the whole range. A year's range metrics scan a whole year of events, so they run once a day
- * (runDaily) rather than with every hourly pass: `ranges: false` skips them.
+ * derived from stored rows where they can be (deriveBlockRanges) and run over the whole range otherwise. A
+ * year's scanned range metrics read a whole year of events, so they run once a day (runDaily) rather than with
+ * every hourly pass: `ranges: false` skips them.
  */
 export async function computeAggregate(db: D1Database, cfg: TowerConfig, grain: Exclude<Grain, "hour">, bucket: number, opts: { ranges?: boolean } = {}) {
   const end = bucketEnd(bucket, grain);
   const counters = METRICS.filter((m) => m.kind === "counter" && m.grains.includes(grain));
   const ranges = METRICS.filter((m) => m.kind === "range" && m.grains.includes(grain));
   const source = grain === "year" ? "month" : "hour";
-  const stmts: Stmt[] = counters.map((d) => clearBucket(d.id, grain, bucket));
-  const ids = counters.map((c) => `'${c.id}'`).join(",");
-  stmts.push({
-    sql: `INSERT INTO metric_rollup (metric, grain, dim, bucket, value, extra, def_version, computed_at)
+  const ids = idList(counters.map((c) => c.id));
+  await batch(db, [
+    // Rows whose finer rows are gone (a recompute, a reset): nothing would overwrite them below.
+    {
+      sql: `DELETE FROM metric_rollup INDEXED BY metric_rollup_bucket WHERE grain = ?1 AND bucket = ?2 AND metric IN (${ids})
+            AND NOT EXISTS (SELECT 1 FROM metric_rollup s WHERE s.metric = metric_rollup.metric AND s.grain = '${source}'
+              AND s.dim = metric_rollup.dim AND s.bucket >= ?3 AND s.bucket < ?4)`,
+      params: [grain, bucket, bucket, end],
+    },
+    // An open bucket is aggregated again and again: a sum that did not move is not written again.
+    {
+      sql: `INSERT INTO metric_rollup (metric, grain, dim, bucket, value, extra, def_version, computed_at)
           SELECT metric, ?, dim, ?, SUM(value), NULL, MAX(def_version), ? FROM metric_rollup
           WHERE grain = '${source}' AND bucket >= ? AND bucket < ? AND metric IN (${ids})
           GROUP BY metric, dim
-          ON CONFLICT(metric, grain, dim, bucket) DO UPDATE SET value=excluded.value, def_version=excluded.def_version, computed_at=excluded.computed_at`,
-    params: [grain, bucket, nowSec(), bucket, end],
-  });
-  await batch(db, stmts);
+          ON CONFLICT(metric, grain, dim, bucket) DO UPDATE SET value=excluded.value, extra=NULL, def_version=excluded.def_version, computed_at=excluded.computed_at
+          WHERE metric_rollup.value IS NOT excluded.value OR metric_rollup.extra IS NOT NULL OR metric_rollup.def_version IS NOT excluded.def_version`,
+      params: [grain, bucket, nowSec(), bucket, end],
+    },
+  ]);
+  const derived = ranges.filter((d) => BLOCK_RANGES.includes(d.id));
+  if (derived.length) {
+    const wanted = new Set(derived.map((d) => d.id));
+    const rows = (await deriveBlockRanges(db, grain, bucket)).filter((r) => wanted.has(r.metric));
+    await writeBuckets(db, rows, derived, grain, bucket);
+  }
   if (opts.ranges === false) return;
-  const rows = await runSqlMetrics(db, cfg, ranges, grain, bucket);
-  await writeBuckets(db, rows, ranges, grain, bucket);
+  const scanned = ranges.filter((d) => !BLOCK_RANGES.includes(d.id));
+  const rows = await runSqlMetrics(db, cfg, scanned, grain, bucket);
+  await writeBuckets(db, rows, scanned, grain, bucket);
 }
 
 const AGG_ORDER: Record<string, number> = { day: 0, week: 1, month: 2, year: 3 };
 
 // ------------------------------------------------------------------ state
+
+/** rollup_state job: time of the last ingested block when the open week, month and year were last refreshed. */
+const OPEN_PERIODS = "open_periods";
 
 export async function getState(db: D1Database, job: string): Promise<number | null> {
   const r = await first<{ last_bucket: number }>(db, `SELECT last_bucket FROM rollup_state WHERE job = ?`, job);
@@ -197,10 +317,12 @@ export function deadlineOf(budgetMs?: number): number {
 /**
  * Hourly rollup with catch-up. Completes every closed hour after the last one done, up to `maxHours` or until
  * `budgetMs` is spent. The day, week, month and year an hour closes are aggregated before the state moves past
- * that hour, so a failure leaves them to the next run instead of stale for good. Buckets still open (the
- * current day, week, month and year, and any the run stopped inside) are refreshed at the end.
+ * that hour, so a failure leaves them to the next run instead of stale for good. Buckets still open are
+ * refreshed at the end: the current day on every run, the current week, month and year when the run closed an
+ * hour or `coarseEvery` seconds after their last refresh (default: an hour), because each refresh reads the
+ * whole period again.
  */
-export async function runHourly(db: D1Database, cfg: TowerConfig, opts: { maxHours?: number; budgetMs?: number } = {}) {
+export async function runHourly(db: D1Database, cfg: TowerConfig, opts: { maxHours?: number; budgetMs?: number; coarseEvery?: number } = {}) {
   const ingested = await ingestedTime(db);
   if (!ingested) return { hours: 0 };
   let last = await getState(db, "hour");
@@ -239,9 +361,15 @@ export async function runHourly(db: D1Database, cfg: TowerConfig, opts: { maxHou
     await computeHour(db, cfg, openHour);
     touch(openHour);
   }
-  const order = [...open.values()].sort((a, b) => AGG_ORDER[a.grain] - AGG_ORDER[b.grain] || a.bucket - b.bucket);
+  // The open week, month and year: when an hour just closed, or once their last refresh is old enough.
+  const refreshed = await getState(db, OPEN_PERIODS);
+  const coarse = done > 0 || refreshed === null || ingested < refreshed || ingested - refreshed >= (opts.coarseEvery ?? HOUR);
+  const order = [...open.values()]
+    .filter((t) => t.grain === "day" || coarse)
+    .sort((a, b) => AGG_ORDER[a.grain] - AGG_ORDER[b.grain] || a.bucket - b.bucket);
   for (const t of order) await computeAggregate(db, cfg, t.grain, t.bucket, { ranges: t.grain !== "year" });
-  return { hours: done, aggregates: aggregates + open.size };
+  if (coarse) await setState(db, OPEN_PERIODS, ingested);
+  return { hours: done, aggregates: aggregates + order.length };
 }
 
 // ------------------------------------------------------------------ daily metrics

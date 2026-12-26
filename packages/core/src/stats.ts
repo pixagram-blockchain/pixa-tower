@@ -12,6 +12,19 @@ type Row = { dim?: string; value: number | null; extra?: unknown };
 const USERS = `is_system = 0 AND is_portal = 0`;
 const FIRST_ACTION = `MIN(COALESCE(first_vote_ts, 1e12), COALESCE(first_post_ts, 1e12), COALESCE(first_comment_ts, 1e12))`;
 
+/**
+ * Votes and comments each artwork published in [?1, ?2) received within 7 days, the author's own excluded.
+ * Each artwork's replies are read through the thread index (posts_root) and its votes through the votes key.
+ * Left to itself SQLite reads the replies through (kind, created_ts), every reply older than the artwork's 7th
+ * day for every artwork: tens of millions of rows for one day of artworks, and past D1's 30 seconds for a week.
+ */
+export const ENGAGEMENT_7D = `SELECT
+   (SELECT COUNT(*) FROM votes v WHERE v.author = p.author AND v.permlink = p.permlink AND v.percent <> 0 AND v.voter <> p.author
+      AND +v.ts < p.created_ts + 604800) AS votes,
+   (SELECT COUNT(*) FROM posts c INDEXED BY posts_root WHERE c.root_author = p.author AND c.root_permlink = p.permlink AND c.kind = 'reply'
+      AND c.author <> p.author AND c.created_ts < p.created_ts + 604800) AS comments
+ FROM posts p WHERE p.kind = 'artwork' AND p.created_ts >= ?1 AND p.created_ts < ?2`;
+
 /** Pixa Power bands for the distribution, in PXP (≈ VESTS on Pixa). */
 export const STAKE_BANDS: { label: string; max: number }[] = [
   { label: "<1k", max: 1e3 },
@@ -211,16 +224,7 @@ export const DAILY_STATS: Record<string, DailySpec> = {
   artwork_engagement_7d: {
     lagDays: 7,
     fn: async ({ db, day, end }) => {
-      const rows = await all<{ votes: number; comments: number }>(
-        db,
-        `SELECT
-           (SELECT COUNT(*) FROM votes v WHERE v.author = p.author AND v.permlink = p.permlink AND v.percent <> 0 AND v.voter <> p.author
-              AND v.ts < p.created_ts + 604800) AS votes,
-           (SELECT COUNT(*) FROM posts c WHERE c.root_author = p.author AND c.root_permlink = p.permlink AND c.kind = 'reply'
-              AND c.author <> p.author AND c.created_ts < p.created_ts + 604800) AS comments
-         FROM posts p WHERE p.kind = 'artwork' AND p.created_ts >= ? AND p.created_ts < ?`,
-        day, end,
-      );
+      const rows = await all<{ votes: number; comments: number }>(db, ENGAGEMENT_7D, day, end);
       return [
         { dim: "votes", value: median(rows.map((r) => r.votes)), extra: { artworks: rows.length } },
         { dim: "comments", value: median(rows.map((r) => r.comments)), extra: { artworks: rows.length } },

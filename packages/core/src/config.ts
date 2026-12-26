@@ -21,6 +21,7 @@ export interface TowerVars {
   VERIFY_SECOND_NODE?: string;
   ARCHIVE_RAW?: string;
   BALANCE_FULL_REFRESH_MAX?: string;
+  OPEN_PERIOD_REFRESH_MINUTES?: string;
   PUBLIC_BASE_URL?: string;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
@@ -47,6 +48,8 @@ export interface TowerConfig {
   verifySecondNode: boolean;
   archiveRaw: boolean;
   balanceFullRefreshMax: number;
+  /** Seconds between two refreshes of the open week, month and year in the rollups (they are also refreshed whenever an hour closes). */
+  openPeriodRefresh: number;
   appUrl: string;
 }
 
@@ -85,6 +88,7 @@ export function loadConfig(vars: TowerVars): TowerConfig {
     verifySecondNode: (vars.VERIFY_SECOND_NODE ?? "true") === "true",
     archiveRaw: vars.ARCHIVE_RAW === "true",
     balanceFullRefreshMax: num(vars.BALANCE_FULL_REFRESH_MAX, 20000),
+    openPeriodRefresh: Math.max(0, num(vars.OPEN_PERIOD_REFRESH_MINUTES, 60)) * 60,
     appUrl: vars.APP_URL || "https://pixagram.com",
   };
 }
