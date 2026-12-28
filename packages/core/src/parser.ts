@@ -46,7 +46,7 @@ export const KNOWN_SIGNED = new Set([
   "cancel_transfer_from_savings", "custom_binary", "decline_voting_rights", "reset_account", "set_reset_account",
   "claim_reward_balance", "delegate_vesting_shares", "account_create_with_delegation", "witness_set_properties",
   "account_update2", "create_proposal", "update_proposal_votes", "remove_proposal", "update_proposal",
-  "collateralized_convert", "recurrent_transfer",
+  "collateralized_convert", "recurrent_transfer", "nft",
 ]);
 
 export const KNOWN_VIRTUAL = new Set([
@@ -59,7 +59,7 @@ export const KNOWN_VIRTUAL = new Set([
   "transfer_to_vesting_completed", "pow_reward", "vesting_shares_split", "account_created",
   "fill_collateralized_convert_request", "system_warning", "fill_recurrent_transfer", "failed_recurrent_transfer",
   "limit_order_cancelled", "producer_missed", "proposal_fee", "collateralized_convert_immediate_conversion",
-  "escrow_approved", "escrow_rejected", "proxy_cleared", "declined_voting_rights",
+  "escrow_approved", "escrow_rejected", "proxy_cleared", "declined_voting_rights", "nft_sold", "nft_royalty",
 ]);
 
 /** Accounts whose authority signed an operation. Used for activity. */
@@ -261,12 +261,17 @@ export function orderedOps(blocks: RawBlock[], startNum: number, vops: RawVop[])
   return blocks.map((block, i) => {
     const num = startNum + i;
     const ts = chainTime(block.timestamp);
+    // The node numbers the operations of a transaction together, a signed one before the virtual ones it causes:
+    // signed operations have the numbers that no virtual operation has.
+    const taken = new Set((byBlock.get(num) ?? []).map((v) => `${v.trx_in_block}:${v.op_in_trx}`));
     const signed: (OpCtx & { k1: number; k2: number; k3: number })[] = [];
     block.transactions.forEach((trx, ti) => {
+      let n = 0;
       trx.operations.forEach((op, oi) => {
+        while (n > 0 && taken.has(`${ti}:${n}`)) n++;
         signed.push({
           block: num, pos: signedPos(ti, oi), ts, type: opName(op.type), value: op.value as Record<string, any>,
-          virtual: false, trxId: block.transaction_ids?.[ti], k1: ti, k2: oi, k3: 0,
+          virtual: false, trxId: block.transaction_ids?.[ti], k1: ti, k2: n++, k3: 0,
         });
       });
     });
@@ -790,6 +795,7 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
     }
     case "account_witness_proxy":
       if (v.proxy) {
+        clearWitnessVotes(s, v.account); // the proxy votes instead
         s.add(`INSERT OR REPLACE INTO proxies (account, proxy, since_block) VALUES (?,?,?)`, v.account, v.proxy, op.block);
       } else {
         s.add(`DELETE FROM proxies WHERE account = ?`, v.account);
@@ -800,7 +806,12 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       );
       return;
     case "proxy_cleared":
-      s.add(`DELETE FROM proxies WHERE account = ?`, v.account);
+      // It names the proxy that ended: when an account changes its proxy, the new one is already stored.
+      s.add(`DELETE FROM proxies WHERE account = ? AND proxy = ?`, v.account, v.proxy);
+      return;
+    case "declined_voting_rights":
+    case "expired_account_notification":
+      clearWitnessVotes(s, v.account);
       return;
     case "witness_update": {
       witnessChange(s, op, v.owner, "signing_key", v.block_signing_key);
@@ -924,6 +935,11 @@ function feed(s: StmtList, op: OpCtx, witness: string, base: Amount, quote: Amou
     `INSERT OR IGNORE INTO feeds (block, pos, ts, witness, base, quote) VALUES (?,?,?,?,?,?)`,
     op.block, op.pos, op.ts, witness, b.amount, q.amount,
   );
+}
+
+/** The chain drops all witness votes of an account at once, without an account_witness_vote for each. */
+function clearWitnessVotes(s: StmtList, account: string) {
+  s.add(`DELETE FROM witness_votes WHERE voter = ?`, account);
 }
 
 function witnessChange(s: StmtList, op: OpCtx, witness: string, field: string, value: unknown) {
