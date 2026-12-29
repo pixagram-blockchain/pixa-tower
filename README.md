@@ -42,7 +42,7 @@ packages/core/src/     shared logic, no Worker APIs: parser, assets, RPC client,
 apps/core/             tower-core Worker (scanner, crons, queue) + wrangler.jsonc
 apps/api/              tower-api Worker (routes, Access verification, OpenAPI) + wrangler.jsonc
 migrations/            D1 schema (0001), seed thresholds (0002), reports, account history and the year grain (0003),
-                       the operation-type index (0004)
+                       the operation-type index (0004), clean-up of stale witness votes (0005)
 scripts/               setup, deploy, migrate, secrets, admin CLI, fixture fetcher, docs generator
 test/                  vitest suites on real Pixa blocks (test/fixtures) and a D1 stand-in on node:sqlite
 docs/METRICS.md        every metric with its definition (generated)
@@ -232,9 +232,10 @@ Retention (daily job): `op_log` and hourly rollups 400 days; 5-minute snapshots 
 ## Tests
 
 ```bash
-npm test                 # 68 tests: parser, idempotency, payout cycle, rollups, every metric's SQL, alerts, review regressions,
+npm test                 # 78 tests: parser, idempotency, payout cycle, rollups, every metric's SQL, alerts, review regressions,
                          # account history, the year grain, every report, the catch-up replay (backoff, gaps, reset),
-                         # and what keeps D1 usage low (unchanged rows are not written, no whole-table reads)
+                         # witness votes the chain removes, and what keeps D1 usage low (unchanged rows are not written,
+                         # no whole-table reads)
 LIVE=1 npm test          # + 2 tests: snapshot and a 300-block ingest against the live chain
 npm run fixtures -- --post author/permlink --out test/fixtures/sample.json --append
 ```
