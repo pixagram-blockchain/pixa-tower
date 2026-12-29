@@ -309,7 +309,7 @@ export const METRICS: MetricDef[] = [
   { id: "reward_pool", title: "Reward pool", unit: "PIXA", section: "economy", kind: "gauge", grains: H, version: 1, description: "reward_balance of the post reward fund." },
   { id: "feed_price", title: "Median price feed", unit: "PIXA per PXS", section: "economy", kind: "gauge", grains: H, version: 1, description: "Current median history price: PIXA per PXS." },
   { id: "feed_spread", title: "Price feed spread", unit: "ratio", section: "economy", kind: "gauge", grains: H, version: 1, description: "(max − min) ÷ median of the active witnesses' latest feeds." },
-  { id: "pxs_debt_ratio", title: "PXS debt ratio", unit: "ratio", section: "economy", kind: "gauge", grains: H, version: 1, description: "PXS supply × feed ÷ virtual supply. Printing stops above 20%; the haircut applies above 30%." },
+  { id: "pxs_debt_ratio", title: "PXS debt ratio", unit: "ratio", section: "economy", kind: "gauge", grains: H, version: 1, description: "PXS supply × feed ÷ virtual supply. Printing stops at the chain's stop line (extra: stop); the haircut applies above 30%." },
   { id: "days_to_stop_print", title: "Days to stop-print line", unit: "days", section: "economy", kind: "daily", grains: D, version: 1, description: "Days until the debt ratio reaches the stop-print percentage at its 30-day linear trend. Empty when the trend is flat or falling." },
   { id: "account_creation_fee", title: "Account creation fee", unit: "PIXA", section: "economy", kind: "gauge", grains: H, version: 1, description: "Median account creation fee voted by witnesses." },
   {

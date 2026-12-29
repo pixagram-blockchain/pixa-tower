@@ -232,7 +232,7 @@ Retention (daily job): `op_log` and hourly rollups 400 days; 5-minute snapshots 
 ## Tests
 
 ```bash
-npm test                 # 78 tests: parser, idempotency, payout cycle, rollups, every metric's SQL, alerts, review regressions,
+npm test                 # 82 tests: parser, idempotency, payout cycle, rollups, every metric's SQL, alerts, review regressions,
                          # account history, the year grain, every report, the catch-up replay (backoff, gaps, reset),
                          # witness votes the chain removes, and what keeps D1 usage low (unchanged rows are not written,
                          # no whole-table reads)

@@ -60,21 +60,43 @@ export async function run(db: D1Database, sql: string, ...params: unknown[]): Pr
 // merged into multi-row statements and moved to the end of the batch without changing the result.
 const MERGEABLE = /^INSERT (?:OR IGNORE )?INTO (op_log|rewards|transfers|stake_events|market_events|authority_events|feeds|witness_missed|community_ops|invariant_events|blocks|follow_events|ledger_events) \(([^)]*)\) VALUES \((\?(?:,\s*\?)*)\)(\s+ON CONFLICT[\s\S]*)?$/;
 
+/** Removals of single rows that can come by the hundreds in one block: the statement up to its list, and one item of it. */
+export const REMOVE_WITNESS_VOTES = { head: "DELETE FROM witness_votes WHERE voter IN ", item: "?" };
+export const REMOVE_PROXY = { head: "DELETE FROM proxies WHERE (account, proxy) IN ", item: "(?,?)" };
+const REMOVALS = [REMOVE_WITNESS_VOTES, REMOVE_PROXY];
+/** The statement for `n` items. */
+export const removal = (r: { head: string; item: string }, n = 1) =>
+  `${r.head}(${r.item === "?" ? "" : "VALUES "}${Array(n).fill(r.item).join(",")})`;
+
 /**
  * Merge single-row inserts into append-only tables into multi-row statements (D1 allows 100 bound
- * parameters per statement). Other statements keep their order; merged ones run after them.
+ * parameters per statement). Other statements keep their order; merged ones run after them. Among those kept,
+ * the removals of a run without any other statement become one per table: one block can hold hundreds.
  */
 export function compact(stmts: Stmt[], maxParams = 99, extraTables: string[] = []): Stmt[] {
   const re = extraTables.length
     ? new RegExp(MERGEABLE.source.replace("(op_log|", `(${extraTables.join("|")}|op_log|`))
     : MERGEABLE;
   const kept: Stmt[] = [];
+  const run = new Map<string, number>(); // removals since the last other statement kept: head -> index in `kept`
   const groups = new Map<string, { head: string; tail: string; width: number; rows: unknown[][] }>();
   for (const st of stmts) {
     const sql = st.sql.replace(/\s+/g, " ").trim();
     const m = sql.match(re);
     if (!m) {
-      kept.push(st);
+      const kind = REMOVALS.find((r) => sql.startsWith(r.head));
+      if (!kind) {
+        run.clear();
+        kept.push(st);
+        continue;
+      }
+      const at = run.get(kind.head);
+      const params = at === undefined ? st.params : [...kept[at].params, ...st.params];
+      if (at === undefined || params.length > maxParams) {
+        run.set(kind.head, kept.push(st) - 1);
+      } else {
+        kept[at] = { sql: removal(kind, params.length / (kind.item.split("?").length - 1)), params };
+      }
       continue;
     }
     const width = m[3].split(",").length;
