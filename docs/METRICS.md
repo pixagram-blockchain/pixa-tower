@@ -106,7 +106,7 @@ Kinds: **counter**, counted per hour; day, week and month are sums of hours, a y
 | `reward_pool` | Reward pool | PIXA | gauge | hour, day, week, month, year | reward_balance of the post reward fund. |
 | `feed_price` | Median price feed | PIXA per PXS | gauge | hour, day, week, month, year | Current median history price: PIXA per PXS. |
 | `feed_spread` | Price feed spread | ratio | gauge | hour, day, week, month, year | (max − min) ÷ median of the active witnesses' latest feeds. |
-| `pxs_debt_ratio` | PXS debt ratio | ratio | gauge | hour, day, week, month, year | PXS supply × feed ÷ virtual supply. Printing stops above 20%; the haircut applies above 30%. |
+| `pxs_debt_ratio` | PXS debt ratio | ratio | gauge | hour, day, week, month, year | PXS supply × feed ÷ virtual supply. Printing stops at the chain's stop line (extra: stop); the haircut applies above 30%. |
 | `days_to_stop_print` | Days to stop-print line | days | daily | day | Days until the debt ratio reaches the stop-print percentage at its 30-day linear trend. Empty when the trend is flat or falling. |
 | `account_creation_fee` | Account creation fee | PIXA | gauge | hour, day, week, month, year | Median account creation fee voted by witnesses. |
 | `pxp_distribution` | Accounts by Pixa Power | accounts | daily | day | User accounts per own-PXP bucket (VESTS × ratio). Dimension: bucket. Extra: effective PXP buckets (own ± delegations). |

@@ -1,7 +1,7 @@
 // The witness votes the Tower counts must be those the chain counts: the chain also drops all votes of an account at once.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { compact, parseRange, replaySafe, type RawBlock, type RawVop } from "@tower/core";
+import { compact, METRIC_BY_ID, parseRange, processInvariants, replaySafe, type RawBlock, type RawVop } from "@tower/core";
 import { cfg, freshDb, root } from "./helpers";
 
 type Op = { type: string; value: Record<string, unknown> };
@@ -157,5 +157,95 @@ describe("NFT operations", () => {
     expect(parsed.stats.unknown).toEqual({});
     expect(red(shim)).toEqual([]);
     expect(rows(shim, `SELECT account, type FROM op_log`)).toEqual(["bob>nft"]);
+  });
+});
+
+const restriction = (account: string, blacklist: "transfer" | "vote", restricted: boolean): Op =>
+  ({ type: "account_restriction_changed", value: { account, blacklist, restricted } });
+
+describe("restrictions by the witnesses' lists", () => {
+  it("the vote list removes the witness votes and the proxy; the transfer list and the end of a restriction do not", async () => {
+    const { shim, db } = freshDb();
+    await apply(db, 10, [{ ops: [vote("alice", "w1"), vote("alice", "w2"), vote("bob", "w1"), proxy("carol", "bob")] }]);
+    await apply(db, 11, [{ vops: [restriction("alice", "transfer", true), restriction("bob", "transfer", true)] }]);
+    expect(votes(shim)).toEqual(["alice>w1", "alice>w2", "bob>w1"]);
+    await apply(db, 12, [{ vops: [restriction("alice", "vote", true), cleared("carol", "bob"), restriction("carol", "vote", true)] }]);
+    expect(votes(shim)).toEqual(["bob>w1"]);
+    expect(proxies(shim)).toEqual([]);
+    await apply(db, 13, [{ vops: [restriction("alice", "vote", false)] }]);
+    expect(votes(shim)).toEqual(["bob>w1"]);
+    await apply(db, 14, [{ ops: [vote("alice", "w3")] }]);
+    await apply(db, 15, [{ vops: [restriction("alice", "transfer", false)] }]);
+    expect(votes(shim)).toEqual(["alice>w3", "bob>w1"]);
+  });
+
+  it("the start, the end and a new vote in one range keep the chain's order", async () => {
+    const { shim, db } = freshDb();
+    const range = [
+      { ops: [vote("alice", "w1"), vote("bob", "w1")] },
+      { vops: [restriction("alice", "vote", true), restriction("bob", "vote", true)] },
+      { vops: [restriction("alice", "vote", false)] },
+      { ops: [vote("alice", "w2")] },
+    ];
+    for (const replay of [false, false, true]) {
+      await apply(db, 10, range, replay);
+      expect(votes(shim)).toEqual(["alice>w2"]);
+    }
+    expect(rows(shim, `SELECT subject, detail FROM invariant_events ORDER BY block, pos`)).toHaveLength(3);
+  });
+
+  it("raises no alert, and hundreds of names at once neither delay another alert nor flood the database", async () => {
+    const { shim, db } = freshDb();
+    const names = Array.from({ length: 800 }, (_, i) => `acc${i}`);
+    const [voting, proxied] = [names.slice(0, 400), names.slice(400)];
+    for (let i = 0; i < 400; i += 200) {
+      await apply(db, 10 + i / 200, [{ ops: [...voting.slice(i, i + 200).map((a) => vote(a, "w1")), ...proxied.slice(i, i + 200).map((a) => proxy(a, "boss"))] }]);
+    }
+    await apply(db, 15, [{ ops: [vote("boss", "w1"), proxy("free", "boss")] }]);
+    expect(votes(shim)).toHaveLength(401);
+    expect(proxies(shim)).toHaveLength(401);
+    const { parsed, stmts } = await apply(db, 20, [{
+      vops: [
+        ...voting.flatMap((a) => [restriction(a, "transfer", true), restriction(a, "vote", true)]),
+        ...proxied.flatMap((a) => [restriction(a, "transfer", true), cleared(a, "boss"), restriction(a, "vote", true)]),
+        { type: "not_yet_known", value: {} },
+      ],
+    }]);
+    expect(votes(shim)).toEqual(["boss>w1"]);
+    expect(proxies(shim)).toEqual(["free>boss"]);
+    expect(parsed.stats.unknown).toEqual({ not_yet_known: 1 });
+    expect(stmts.length).toBeLessThan(200);
+    expect(Math.max(...stmts.map((s) => s.params.length))).toBeLessThanOrEqual(100);
+    const events = await processInvariants(db);
+    expect(events.map((e) => [e.key, e.severity])).toEqual([["invariant|unknown_op|not_yet_known", "red"]]);
+    expect(rows(shim, `SELECT COUNT(*) FROM invariant_events WHERE kind = 'account_restriction' AND severity = 'info'`)).toEqual(["1600"]);
+  });
+});
+
+describe("PXS returned from a conversion", () => {
+  const nai = (amount: string, id: string) => ({ amount, precision: 3, nai: id });
+  const pxs = (amount: string) => nai(amount, "@@000000013");
+  const pixa = (amount: string) => nai(amount, "@@000000021");
+
+  it("is recorded for the owner, whole or in part, and does not count as converted", async () => {
+    const { shim, db } = freshDb();
+    const { parsed } = await apply(db, 10, [{
+      vops: [
+        { type: "fill_convert_request", value: { owner: "alice", requestid: 1, amount_in: pxs("700"), amount_out: pixa("900000") } },
+        { type: "convert_request_returned", value: { owner: "alice", requestid: 1, amount: pxs("300") } },
+        { type: "convert_request_returned", value: { owner: "bob", requestid: 7, amount: pxs("5000") } },
+      ],
+    }]);
+    expect(parsed.stats.unknown).toEqual({});
+    expect(red(shim)).toEqual([]);
+    expect(rows(shim, `SELECT op, account, amount_in, amount_out, asset_out, json_extract(detail, '$.requestid') FROM market_events ORDER BY pos`)).toEqual([
+      "fill_convert_request>alice>700>900000>PIXA>1",
+      "convert_request_returned>alice>>300>PXS>1",
+      "convert_request_returned>bob>>5000>PXS>7",
+    ]);
+    const burned = METRIC_BY_ID.get("burns")!;
+    const day = Math.floor(T0 / 86400) * 86400;
+    const r = shim.sqlite.prepare(burned.sql!).all(day, day + 86400) as { dim: string; value: number }[];
+    expect(r.find((x) => x.dim === "pxs_converted")?.value).toBe(0.7);
   });
 });

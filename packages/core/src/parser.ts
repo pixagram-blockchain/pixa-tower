@@ -6,7 +6,7 @@ import { amountOf, parseAmount, parsePrice, pick, type Amount } from "./assets";
 import { PORTAL_RE, type TowerConfig } from "./config";
 import { imageInfo, isArtworkBody, sha256Hex } from "./image";
 import type { RawBlock, RawOp, RawVop } from "./rpc";
-import { seq, signedPos, StmtList, virtualPos } from "./sql";
+import { removal, REMOVE_PROXY, REMOVE_WITNESS_VOTES, seq, signedPos, StmtList, virtualPos } from "./sql";
 import { chainTime } from "./time";
 
 export interface OpCtx {
@@ -60,6 +60,7 @@ export const KNOWN_VIRTUAL = new Set([
   "fill_collateralized_convert_request", "system_warning", "fill_recurrent_transfer", "failed_recurrent_transfer",
   "limit_order_cancelled", "producer_missed", "proposal_fee", "collateralized_convert_immediate_conversion",
   "escrow_approved", "escrow_rejected", "proxy_cleared", "declined_voting_rights", "nft_sold", "nft_royalty",
+  "convert_request_returned", "account_restriction_changed",
 ]);
 
 /** Accounts whose authority signed an operation. Used for activity. */
@@ -691,6 +692,12 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       market(s, op, v.owner, i.amount, i.asset, o.amount, o.asset, { requestid: v.requestid, excess: v.excess_collateral });
       return;
     }
+    // PXS of a conversion request that were not converted: they go back to the owner.
+    case "convert_request_returned": {
+      const back = amt(v.amount);
+      market(s, op, v.owner, null, null, back.amount, back.asset, { requestid: v.requestid });
+      return;
+    }
     case "limit_order_create":
     case "limit_order_create2": {
       const sell = amt(v.amount_to_sell);
@@ -807,11 +814,22 @@ async function handleOp(s: StmtList, op: OpCtx, cfg: TowerConfig, hash: (b: stri
       return;
     case "proxy_cleared":
       // It names the proxy that ended: when an account changes its proxy, the new one is already stored.
-      s.add(`DELETE FROM proxies WHERE account = ? AND proxy = ?`, v.account, v.proxy);
+      s.add(removal(REMOVE_PROXY), v.account, v.proxy);
       return;
     case "declined_voting_rights":
     case "expired_account_notification":
       clearWitnessVotes(s, v.account);
+      return;
+    case "account_restriction_changed":
+      // The witnesses' lists: "transfer" or "vote". The witness votes do not come back when the restriction ends.
+      if (v.blacklist === "vote" && v.restricted) clearWitnessVotes(s, v.account);
+      // Kept as a record, already handled (alerted = 1): one list can hold hundreds of names, and the alert job
+      // takes 200 new events per run.
+      s.add(
+        `INSERT OR IGNORE INTO invariant_events (block, pos, ts, kind, severity, subject, detail, alerted) VALUES (?,?,?,?,?,?,?,?)`,
+        op.block, op.pos, op.ts, "account_restriction", "info", v.account,
+        JSON.stringify({ blacklist: v.blacklist, restricted: !!v.restricted }), 1,
+      );
       return;
     case "witness_update": {
       witnessChange(s, op, v.owner, "signing_key", v.block_signing_key);
@@ -939,7 +957,7 @@ function feed(s: StmtList, op: OpCtx, witness: string, base: Amount, quote: Amou
 
 /** The chain drops all witness votes of an account at once, without an account_witness_vote for each. */
 function clearWitnessVotes(s: StmtList, account: string) {
-  s.add(`DELETE FROM witness_votes WHERE voter = ?`, account);
+  s.add(removal(REMOVE_WITNESS_VOTES), account);
 }
 
 function witnessChange(s: StmtList, op: OpCtx, witness: string, field: string, value: unknown) {
